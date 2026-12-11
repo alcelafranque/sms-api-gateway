@@ -151,8 +151,8 @@ impl Dispatcher {
         tracing::info!("webhook dispatcher stopped");
     }
 
-    /// Attempts one batch of due deliveries; returns how many were
-    /// attempted. In-flight deliveries are short (bounded by the HTTP
+    /// Processes one batch of due deliveries; returns how many were
+    /// claimed. In-flight requests are short (bounded by the HTTP
     /// timeout) and always run to completion so their outcome is recorded.
     pub async fn dispatch_once(self: &Arc<Self>) -> sqlx::Result<usize> {
         let claimed = self.claim().await?;
@@ -197,6 +197,28 @@ impl Dispatcher {
     }
 
     async fn deliver(&self, d: Claimed) {
+        let max_age = Duration::from_secs(self.config.max_age_secs);
+        let expired = |at: DateTime<Utc>| {
+            at.signed_duration_since(d.created_at)
+                .to_std()
+                .is_ok_and(|age| age >= max_age)
+        };
+        // The age limit applies to retries. Always allow the first attempt.
+        if d.attempts > 0 && expired(Utc::now()) {
+            tracing::warn!(event_id = %d.id, attempts = d.attempts, "webhook retry expired");
+            metrics::counter!(m::WEBHOOK_DELIVERIES, "outcome" => "failed").increment(1);
+            self.finish(
+                d.id,
+                d.attempts,
+                "failed",
+                None,
+                Some("webhook retry window expired"),
+                None,
+            )
+            .await;
+            return;
+        }
+
         let (url, secret) = match (d.enabled, d.webhook_url, d.webhook_secret) {
             (true, Some(url), Some(secret)) => (url, secret),
             _ => {
@@ -262,8 +284,7 @@ impl Dispatcher {
         let schedule = &self.config.retry_schedule_secs;
         let delay = schedule[(d.attempts as usize).min(schedule.len() - 1)];
         let next = Utc::now() + chrono::Duration::seconds(delay as i64);
-        let deadline = d.created_at + chrono::Duration::seconds(self.config.max_age_secs as i64);
-        if next > deadline {
+        if expired(next) {
             tracing::warn!(event_id = %d.id, attempts, %error, "webhook abandoned");
             metrics::counter!(m::WEBHOOK_DELIVERIES, "outcome" => "failed").increment(1);
             self.finish(d.id, attempts, "failed", status_code, Some(&error), None)

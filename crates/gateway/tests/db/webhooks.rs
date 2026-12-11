@@ -123,3 +123,29 @@ async fn deliveries_are_abandoned_after_max_age(pool: PgPool) {
     assert_eq!(dispatcher(&pool, 0).dispatch_once().await.unwrap(), 1);
     assert_eq!(delivery(&pool, id).await, ("failed".into(), 1, 1));
 }
+
+#[sqlx::test(migrator = "gateway::db::MIGRATOR")]
+async fn overdue_retry_is_abandoned_without_another_request(pool: PgPool) {
+    let (receiver, url) = spawn_receiver().await;
+    let (app, _) = create_app(&pool, "otp", Some(&url), &[], false).await;
+    let id = enqueue(&pool, app.id).await;
+    let dispatcher = dispatcher(&pool, 3600);
+
+    *receiver.failures.lock().unwrap() = 1;
+    assert_eq!(dispatcher.dispatch_once().await.unwrap(), 1);
+    assert_eq!(delivery(&pool, id).await, ("pending".into(), 1, 1));
+
+    // Simulate resuming the dispatcher after the retry window has elapsed.
+    sqlx::query(
+        "UPDATE webhook_deliveries SET created_at = now() - interval '2 hours' WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    make_due(&pool).await;
+    dispatcher.dispatch_once().await.unwrap();
+
+    assert_eq!(delivery(&pool, id).await, ("failed".into(), 1, 1));
+    assert_eq!(receiver.hits.lock().unwrap().len(), 1);
+}
