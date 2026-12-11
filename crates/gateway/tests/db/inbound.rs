@@ -44,7 +44,7 @@ async fn inbound(pool: &PgPool) -> Vec<(String, String, Option<Uuid>, String)> {
     .unwrap()
 }
 
-async fn device_inbox(dev: &DevModem) -> usize {
+async fn device_inbox(dev: &dyn SmsModem) -> usize {
     dev.inbox().await.unwrap().len()
 }
 
@@ -113,7 +113,11 @@ async fn routes_by_keyword_then_reply_then_default(pool: PgPool) {
             ),
         ]
     );
-    assert_eq!(device_inbox(&dev).await, 0, "ingested messages are deleted");
+    assert_eq!(
+        device_inbox(dev.as_ref()).await,
+        0,
+        "ingested messages are deleted"
+    );
     let received_events: Vec<Uuid> = deliveries(&pool)
         .await
         .into_iter()
@@ -147,12 +151,31 @@ async fn inbox_keeps_identical_entries_and_deduplicates_rereads(pool: PgPool) {
     );
     let now = chrono::Local::now().naive_local();
     for _ in 0..2 {
-        device.inject_inbound_at("+33700000000", "same time", now);
+        device.inject_inbound_at("+33700000000", "same time", Some(now));
+        device.inject_inbound_at("+33700000000", "missing time", None);
     }
     for _ in 0..2 {
         keep.poll_once(&mut PollState::default()).await.unwrap();
     }
-    assert_eq!(inbound(&pool).await.len(), 2);
+    let stored = inbound(&pool).await;
+    for text in ["same time", "missing time"] {
+        assert_eq!(stored.iter().filter(|row| row.1 == text).count(), 2);
+    }
+
+    let remove = poller(&pool, &handle, InboundConfig::default());
+    remove.poll_once(&mut PollState::default()).await.unwrap();
+    assert!(device.inbox().await.unwrap().is_empty());
+    device.inject_inbound_at("+33700000000", "missing time", None);
+    keep.poll_once(&mut PollState::default()).await.unwrap();
+    assert_eq!(inbound(&pool).await.len(), 5);
+
+    // The SMS can also be removed outside the gateway.
+    let remaining = device.inbox().await.unwrap().pop().unwrap();
+    device.delete(&remaining.inbox_ref).await.unwrap();
+    keep.poll_once(&mut PollState::default()).await.unwrap();
+    device.inject_inbound_at("+33700000000", "missing time", None);
+    keep.poll_once(&mut PollState::default()).await.unwrap();
+    assert_eq!(inbound(&pool).await.len(), 6);
 }
 
 #[sqlx::test(migrator = "gateway::db::MIGRATOR")]
@@ -174,7 +197,7 @@ async fn messages_left_on_the_device_are_stored_once(pool: PgPool) {
         poller.poll_once(&mut PollState::default()).await.unwrap();
     }
     assert_eq!(inbound(&pool).await.len(), 2);
-    assert_eq!(device_inbox(&dev).await, 2);
+    assert_eq!(device_inbox(dev.as_ref()).await, 2);
 
     // A paused modem is not polled.
     handle.pause(None).await;

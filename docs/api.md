@@ -158,7 +158,7 @@ Outbound and inbound messages share one representation, also used as the
 | `error` | string or null | Last error (outbound). Informational, not a stable format. |
 | `next_attempt_at` | timestamp or null | Next attempt while a retry is scheduled (status `queued` only). |
 | `sent_at` | timestamp or null | When the device sent or accepted the message (outbound). |
-| `received_at` | timestamp or null | Reception time reported by the device, converted to UTC with `modem.timezone` (inbound). |
+| `received_at` | timestamp or null | Inbound reception time converted to UTC with `modem.timezone`, or ingestion time if the device time cannot be read. |
 | `routed_by` | string or null | Inbound routing rule: `keyword`, `reply`, `default` (or `none`, never visible through the API). |
 | `created_at`, `updated_at` | timestamp | RFC 3339, UTC. |
 
