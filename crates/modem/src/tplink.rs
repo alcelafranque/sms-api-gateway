@@ -219,29 +219,34 @@ impl SmsModem for TplinkModem {
         Ok(entries
             .into_iter()
             .map(|entry| {
-                let received_at = entry.received_at.unwrap_or_else(|| {
+                if entry.received_at.is_none() {
                     warn!(
                         index = entry.index,
                         raw = %entry.received_time,
-                        "unrecognized SMS reception time, using the current time"
+                        "unrecognized SMS reception time"
                     );
-                    chrono::Local::now().naive_local()
-                });
+                }
+                let inbox_ref = InboxRef {
+                    index: entry.index,
+                    locator: Locator::encode(&entry),
+                };
                 InboundSms {
-                    inbox_ref: InboxRef {
-                        index: entry.index,
-                        locator: Locator::encode(&entry),
-                    },
+                    inbox_ref,
                     from: entry.from,
                     text: entry.content,
-                    received_at,
+                    received_at: entry.received_at,
+                    unparsed_received_at: if entry.received_at.is_none() {
+                        entry.received_time
+                    } else {
+                        String::new()
+                    },
                     unread: entry.unread,
                 }
             })
             .collect())
     }
 
-    async fn delete(&self, inbox_ref: &InboxRef) -> Result<()> {
+    async fn delete(&self, inbox_ref: &InboxRef) -> Result<bool> {
         let wanted = Locator::parse(&inbox_ref.locator).ok_or_else(|| {
             ModemError::Protocol(format!(
                 "invalid TP-Link inbox locator {:?}",
@@ -253,7 +258,7 @@ impl SmsModem for TplinkModem {
             .delete_sms_resolved(|entries| resolve(entries, inbox_ref.index, wanted.fingerprint))
             .await
             .map_err(map_err)?;
-        match deleted {
+        match &deleted {
             Some(entry) => {
                 if entry.location.page != wanted.page || entry.location.stack != wanted.stack {
                     debug!(
@@ -268,7 +273,7 @@ impl SmsModem for TplinkModem {
                 "message already gone from the inbox"
             ),
         }
-        Ok(())
+        Ok(deleted.is_some())
     }
 
     async fn status(&self) -> Result<ModemStatus> {

@@ -32,15 +32,15 @@ impl MockModem {
 
     /// Simulates the reception of a message.
     pub fn inject_inbound(&self, from: impl Into<String>, text: impl Into<String>) {
-        self.inject_inbound_at(from, text, Local::now().naive_local());
+        self.inject_inbound_at(from, text, Some(Local::now().naive_local()));
     }
 
-    /// Simulates reception with a specified device time.
+    /// Simulates reception with a specified device time, or a missing one.
     pub fn inject_inbound_at(
         &self,
         from: impl Into<String>,
         text: impl Into<String>,
-        received_at: NaiveDateTime,
+        received_at: Option<NaiveDateTime>,
     ) {
         let mut state = self.state.lock().unwrap();
         state.next_index += 1;
@@ -53,6 +53,7 @@ impl MockModem {
             from: from.into(),
             text: text.into(),
             received_at,
+            unparsed_received_at: String::new(),
             unread: true,
         });
     }
@@ -82,13 +83,11 @@ impl SmsModem for MockModem {
         Ok(self.state.lock().unwrap().inbox.clone())
     }
 
-    async fn delete(&self, inbox_ref: &InboxRef) -> Result<()> {
-        self.state
-            .lock()
-            .unwrap()
-            .inbox
-            .retain(|m| m.inbox_ref != *inbox_ref);
-        Ok(())
+    async fn delete(&self, inbox_ref: &InboxRef) -> Result<bool> {
+        let mut state = self.state.lock().unwrap();
+        let before = state.inbox.len();
+        state.inbox.retain(|m| m.inbox_ref != *inbox_ref);
+        Ok(state.inbox.len() < before)
     }
 
     async fn status(&self) -> Result<ModemStatus> {
