@@ -6,7 +6,7 @@ use gateway::modem_ctl::ModemHandle;
 use gateway::phone::NumberPolicy;
 use gateway::workers::inbound::{InboundPoller, PollState};
 use gateway::workers::outbound::OutboundWorker;
-use modem::SmsModem;
+use modem::{MockModem, SmsModem};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -21,6 +21,16 @@ fn poller(pool: &PgPool, modem: &Arc<ModemHandle>, inbound: InboundConfig) -> In
         policy: Arc::new(NumberPolicy::new(&config().validation)),
         webhook_wake: wake(),
     }
+}
+
+fn mock_modem() -> (Arc<MockModem>, Arc<ModemHandle>) {
+    let device = Arc::new(MockModem::default());
+    let handle = Arc::new(ModemHandle::new(
+        device.clone(),
+        Default::default(),
+        std::time::Duration::from_secs(5),
+    ));
+    (device, handle)
 }
 
 /// `(sender, text, app_id, routed_by)` of stored inbound messages.
@@ -122,6 +132,27 @@ async fn routes_by_keyword_then_reply_then_default(pool: PgPool) {
     let last = inbound(&pool).await.pop().unwrap();
     assert_eq!((last.2, last.3.as_str()), (None, "none"));
     assert_eq!(deliveries(&pool).await.len(), 4);
+}
+
+#[sqlx::test(migrator = "gateway::db::MIGRATOR")]
+async fn inbox_keeps_identical_entries_and_deduplicates_rereads(pool: PgPool) {
+    let (device, handle) = mock_modem();
+    let keep = poller(
+        &pool,
+        &handle,
+        InboundConfig {
+            delete_after_ingest: false,
+            ..InboundConfig::default()
+        },
+    );
+    let now = chrono::Local::now().naive_local();
+    for _ in 0..2 {
+        device.inject_inbound_at("+33700000000", "same time", now);
+    }
+    for _ in 0..2 {
+        keep.poll_once(&mut PollState::default()).await.unwrap();
+    }
+    assert_eq!(inbound(&pool).await.len(), 2);
 }
 
 #[sqlx::test(migrator = "gateway::db::MIGRATOR")]
