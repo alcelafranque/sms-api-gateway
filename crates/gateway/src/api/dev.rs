@@ -7,6 +7,8 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use axum::extract::State;
 use axum::http::StatusCode;
+use chrono::Utc;
+use chrono_tz::Tz;
 use modem::{InboundSms, InboxRef, MockModem, ModemError, ModemStatus, SendOutcome, SmsModem};
 use serde::{Deserialize, Serialize};
 
@@ -32,16 +34,31 @@ struct Faults {
 }
 
 /// [`MockModem`] with scriptable failures.
-#[derive(Default)]
 pub struct DevModem {
     inner: MockModem,
     faults: Mutex<Faults>,
+    timezone: Tz,
+}
+
+impl Default for DevModem {
+    fn default() -> Self {
+        Self::new(chrono_tz::Europe::Paris)
+    }
 }
 
 impl DevModem {
+    pub fn new(timezone: Tz) -> Self {
+        Self {
+            inner: MockModem::default(),
+            faults: Mutex::default(),
+            timezone,
+        }
+    }
+
     /// Simulates the reception of a message.
     pub fn inject_inbound(&self, from: impl Into<String>, text: impl Into<String>) {
-        self.inner.inject_inbound(from, text);
+        let received_at = Utc::now().with_timezone(&self.timezone).naive_local();
+        self.inner.inject_inbound_at(from, text, received_at);
     }
 
     /// Messages that left the (mock) device.

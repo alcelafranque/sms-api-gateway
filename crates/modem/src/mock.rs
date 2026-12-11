@@ -1,7 +1,7 @@
 use std::sync::Mutex;
 
 use async_trait::async_trait;
-use chrono::Local;
+use chrono::{Local, NaiveDateTime};
 
 use crate::{InboundSms, InboxRef, ModemStatus, Result, SendOutcome, SmsModem};
 
@@ -32,6 +32,16 @@ impl MockModem {
 
     /// Simulates the reception of a message.
     pub fn inject_inbound(&self, from: impl Into<String>, text: impl Into<String>) {
+        self.inject_inbound_at(from, text, Local::now().naive_local());
+    }
+
+    /// Simulates reception with a specified device time.
+    pub fn inject_inbound_at(
+        &self,
+        from: impl Into<String>,
+        text: impl Into<String>,
+        received_at: NaiveDateTime,
+    ) {
         let mut state = self.state.lock().unwrap();
         state.next_index += 1;
         let index = state.next_index;
@@ -42,7 +52,7 @@ impl MockModem {
             },
             from: from.into(),
             text: text.into(),
-            received_at: Local::now().naive_local(),
+            received_at,
             unread: true,
         });
     }

@@ -185,7 +185,8 @@ impl OutboundWorker {
     /// Moves the oldest due message to `sending` (attempts + 1).
     async fn claim(&self) -> sqlx::Result<Option<Message>> {
         sqlx::query_as(&format!(
-            "UPDATE messages SET status = 'sending', attempts = attempts + 1, updated_at = now()
+            "UPDATE messages SET status = 'sending', attempts = attempts + 1,
+                                 send_attempted_at = now(), updated_at = now()
              WHERE id = (
                 SELECT id FROM messages
                 WHERE status = 'queued' AND next_attempt_at <= now()
