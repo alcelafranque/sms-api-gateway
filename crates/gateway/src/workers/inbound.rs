@@ -1,10 +1,9 @@
 //! Inbound poller: reads the device inbox, stores new messages, deletes them
 //! from the device and queues `message.received` webhooks.
 //!
-//! Order: insert (one transaction, webhook deliveries included) → delete
-//! from the device → wake the webhook dispatcher. A crash between two steps
-//! loses nothing: messages still on the device are deduplicated on
-//! `(sender, device reception time, sha256(text), occurrence)` at the next scan.
+//! Insert messages and webhook deliveries in one transaction, wake the
+//! dispatcher, then delete from the device. A later scan deduplicates entries
+//! still on the device by sender, reception time, text hash and occurrence.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -84,29 +83,42 @@ impl InboundPoller {
         }
 
         let mut inbox = session.inbox().await?;
+        let queued_webhooks = if inbox.is_empty() {
+            sqlx::query(
+                "UPDATE messages SET inbox_removed_at = now()
+                 WHERE direction = 'inbound' AND device_received_at IS NULL
+                   AND inbox_removed_at IS NULL",
+            )
+            .execute(&self.pool)
+            .await?;
+            false
+        } else {
+            self.store(&inbox).await?
+        };
         state.last_full_scan = Some(Instant::now());
         state.unread_at_last_scan = Some(unread);
-        if inbox.is_empty() {
-            return Ok(());
+
+        if queued_webhooks {
+            self.webhook_wake.notify_one();
         }
-
-        let queued_webhooks = self.store(&inbox).await?;
-
         if self.config.delete_after_ingest {
             // Highest index first, in case the device renumbers the
             // remaining entries after a deletion.
             inbox.sort_by_key(|sms| std::cmp::Reverse(sms.inbox_ref.index));
             for sms in &inbox {
-                if let Err(e) = session.delete(&sms.inbox_ref).await {
-                    tracing::warn!(index = sms.inbox_ref.index, error = %e, "cannot delete SMS from the device");
-                    if e.is_retryable() {
-                        break; // device unreachable: retry at the next scan
+                match session.delete(&sms.inbox_ref).await {
+                    Ok(true) if sms.received_at.is_none() => {
+                        self.record_undated_deletion(sms).await?;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::warn!(index = sms.inbox_ref.index, error = %e, "cannot delete SMS from the device");
+                        if e.is_retryable() {
+                            break; // device unreachable: retry at the next scan
+                        }
                     }
                 }
             }
-        }
-        if queued_webhooks {
-            self.webhook_wake.notify_one();
         }
         Ok(())
     }
@@ -129,15 +141,22 @@ impl InboundPoller {
             let from = self.policy.sender(&sms.from);
             let body_sha256 = sha256(&sms.text);
             let occurrence = occurrences
-                .entry((from.clone(), sms.received_at, body_sha256.clone()))
+                .entry((
+                    from.clone(),
+                    sms.received_at,
+                    sms.unparsed_received_at.as_str(),
+                    body_sha256.clone(),
+                ))
                 .or_insert(0i32);
             *occurrence += 1;
-            let reply_timestamp = self
-                .timezone
-                .from_local_datetime(&sms.received_at)
-                .single()
+            let reply_timestamp = sms
+                .received_at
+                .and_then(|at| self.timezone.from_local_datetime(&at).single())
                 .map(|at| at.with_timezone(&Utc))
                 .filter(|at| *at <= scanned_at);
+            let received_at = sms
+                .received_at
+                .map(|at| device_time_to_utc(self.timezone, at));
             let (app_id, routed_by) = self
                 .route(
                     &mut tx,
@@ -150,10 +169,15 @@ impl InboundPoller {
                 .await?;
             let inserted: Option<Message> = sqlx::query_as(&format!(
                 "INSERT INTO messages (id, app_id, direction, status, peer, body, body_sha256,
-                                       device_received_at, received_at, routed_by, inbox_occurrence)
-                 VALUES ($1, $2, 'inbound', 'received', $3, $4, $5, $6, $7, $8, $9)
-                 ON CONFLICT (peer, device_received_at, body_sha256, inbox_occurrence)
-                    WHERE direction = 'inbound' DO NOTHING
+                                       device_received_at, received_at, routed_by,
+                                       unparsed_device_time, inbox_occurrence)
+                 VALUES ($1, $2, 'inbound', 'received', $3, $4, $5, $6, $7, $8, $9, $10)
+                 ON CONFLICT (
+                    peer, COALESCE(device_received_at, '-infinity'::timestamp),
+                    unparsed_device_time, body_sha256, inbox_occurrence
+                 ) WHERE direction = 'inbound'
+                     AND (device_received_at IS NOT NULL OR inbox_removed_at IS NULL)
+                 DO NOTHING
                  RETURNING {MESSAGE_COLUMNS}"
             ))
             .bind(Uuid::now_v7())
@@ -162,8 +186,9 @@ impl InboundPoller {
             .bind(&sms.text)
             .bind(body_sha256)
             .bind(sms.received_at)
-            .bind(device_time_to_utc(self.timezone, sms.received_at))
+            .bind(received_at.unwrap_or(scanned_at))
             .bind(routed_by)
+            .bind(&sms.unparsed_received_at)
             .bind(*occurrence)
             .fetch_optional(&mut *tx)
             .await?;
@@ -181,6 +206,28 @@ impl InboundPoller {
         }
         tx.commit().await?;
         Ok(queued)
+    }
+
+    /// An undated fingerprint can be reused by a later SMS. Release one
+    /// occurrence only when the device confirms a deletion, keeping the
+    /// remaining occurrence numbers contiguous.
+    async fn record_undated_deletion(&self, sms: &InboundSms) -> sqlx::Result<()> {
+        sqlx::query(
+            "UPDATE messages SET inbox_removed_at = now() WHERE id = (
+                 SELECT id FROM messages
+                 WHERE direction = 'inbound' AND device_received_at IS NULL
+                   AND inbox_removed_at IS NULL
+                   AND peer = $1 AND unparsed_device_time = $2 AND body_sha256 = $3
+                 ORDER BY inbox_occurrence DESC
+                 LIMIT 1
+             )",
+        )
+        .bind(self.policy.sender(&sms.from))
+        .bind(&sms.unparsed_received_at)
+        .bind(sha256(&sms.text))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// Keyword prefix, then reply correlation, then the default app.

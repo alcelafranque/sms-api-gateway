@@ -239,22 +239,27 @@ The inbound poller runs every `inbound.poll_interval_secs`:
    The gateway inserts the messages and their `message.received` webhook
    deliveries in one transaction. Device indexes can be reused after
    deletion.
-4. **Delete from the device** (when `inbound.delete_after_ingest` is true,
-   the default), highest index first. Each deletion re-reads the inbox and
-   only deletes an entry with the same sender, text and reception time, so
-   a reused index never causes the wrong message to be deleted. A deletion
-   that fails because the device is unreachable stops the loop until the
-   next scan.
-5. **Wake** the webhook dispatcher.
+4. **Wake** the webhook dispatcher after the transaction commits.
+5. **Delete from the device** (when `inbound.delete_after_ingest` is true,
+   the default), highest index first. The TP-Link driver locates the
+   message again, selects its page and rereads the page to confirm its
+   index, sender, text and raw reception time. It uses the stack from
+   that final read. The firmware uses separate read and delete requests,
+   so an inbox change in between can still affect deletion. A device
+   connection failure stops the loop until the next scan.
 
-A crash between two steps loses nothing: a message still on the device is
-read again at the next scan and dropped by the dedup key.
+A message left on the device after a crash is matched by its dedup key
+when the next scan reads it again.
 
 The device reports a naive local time (`YYYY-MM-DD HH:MM:SS`). The gateway
 keeps it as `device_received_at` (part of the dedup key) and converts it to
 UTC with `modem.timezone` for `received_at`. During the autumn DST overlap
 the earliest instant is chosen; a time inside the spring gap is shifted by
-one hour.
+one hour. When the time cannot be parsed, `received_at` is the UTC
+ingestion time. Deduplication uses the raw value the device reported and
+keeps that fingerprint active until a confirmed deletion or a verified
+empty inbox. If an undated entry is replaced outside the gateway by an
+identical one between scans, the inbox provides no way to tell them apart.
 
 Senders are normalized to E.164 when they parse as phone numbers
 (national numbers use `validation.default_region`). Alphanumeric senders and
@@ -278,7 +283,8 @@ most one app, by the first rule that matches:
    claims it, before the modem call. This is a timing heuristic for
    routing. An attempt later than the device timestamp
    is ineligible, including one in the same second when the device reports
-   whole seconds. An ambiguous or future reception time skips this rule.
+   whole seconds. A missing, ambiguous or future reception time skips this
+   rule.
 3. **Default.** `inbound.default_app`, if set and enabled.
 
 The rule that matched is stored in `routed_by` (`keyword`, `reply`,
@@ -375,8 +381,8 @@ Outbound and inbound SMS in one table.
 | `idempotency_key`, `request_hash` | Unique per app; the hash of `[to, text, client_ref]` detects a key reused for a different request. |
 | `attempts`, `last_error`, `next_attempt_at` | Outbound retry state. |
 | `send_attempted_at` | Outbound: when the worker claimed the latest attempt. |
-| `device_received_at`, `received_at` | Inbound: naive device time, and the same converted to UTC. |
-| `inbox_occurrence` | Inbound: occurrence within a fingerprint. |
+| `device_received_at`, `received_at` | Inbound: naive device time when available, and its UTC conversion or the UTC ingestion time. |
+| `unparsed_device_time`, `inbox_occurrence`, `inbox_removed_at` | Inbound deduplication: raw unparseable time, occurrence within a fingerprint, and when a missing-time occurrence was retired. |
 | `routed_by` | Inbound: `keyword`, `reply`, `default` or `none`. |
 | `sent_at` | Outbound: when the device sent or accepted the message. |
 | `body_purged_at` | Set by the retention job. |

@@ -109,7 +109,7 @@ pub trait SmsModem: Send + Sync {
     async fn send(&self, to: &str, text: &str) -> Result<SendOutcome>;
     async fn unread_count(&self) -> Result<u32>;
     async fn inbox(&self) -> Result<Vec<InboundSms>>;
-    async fn delete(&self, inbox_ref: &InboxRef) -> Result<()>;
+    async fn delete(&self, inbox_ref: &InboxRef) -> Result<bool>;
     async fn status(&self) -> Result<ModemStatus>;
     async fn release(&self) -> Result<()> { Ok(()) }
 }
@@ -129,9 +129,13 @@ pub trait SmsModem: Send + Sync {
 3. `send` receives a validated E.164 number and text. Return `Sent` only
    when the device confirmed the message left, `Submitted` otherwise.
 4. `inbox` returns every stored message, with the reception time as the
-   device reports it (naive local time). `InboxRef::locator` is yours: it
-   must let `delete` find the right message even if the inbox changed since
-   the listing. Deleting a message that is already gone is not an error.
+   device reports it (naive local time). When that time cannot be parsed,
+   set `received_at` to `None` and keep the raw value in
+   `unparsed_received_at`: the gateway uses it for deduplication.
+   `InboxRef::locator` is yours: it must let `delete` find the right
+   message even if the inbox changed since the listing. `delete` returns
+   `true` when it removed the message and `false` when the message was
+   already gone, which is not an error.
 5. `release` frees any device session (used by pause and shutdown); the
    next call must reopen it transparently.
 6. Implementations must be safe to share between tasks. The gateway

@@ -320,7 +320,7 @@ impl ModemSession<'_> {
             .await
     }
 
-    pub async fn delete(&self, inbox_ref: &InboxRef) -> modem::Result<()> {
+    pub async fn delete(&self, inbox_ref: &InboxRef) -> modem::Result<bool> {
         self.run(
             "delete",
             ModemError::Unavailable,

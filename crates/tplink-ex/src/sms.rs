@@ -367,9 +367,9 @@ impl Session {
         self.select_page(0).await?;
         let data = self.act(&Act::get(BOX_OID, &[])).await?;
         let obj = as_list(data).into_iter().next().unwrap_or_default();
-        Ok(int_attr(&obj, "totalNumber")
+        int_attr(&obj, "totalNumber")
             .and_then(|n| u32::try_from(n).ok())
-            .unwrap_or(0))
+            .ok_or_else(|| Error::Protocol("incorrect or missing inbox totalNumber".into()))
     }
 
     /// Selects an inbox page (1-based; 0 reloads the box). The firmware
@@ -430,6 +430,11 @@ impl Session {
                     all.push(entry);
                 }
             }
+        }
+        if total > 0 && all.is_empty() {
+            return Err(Error::Protocol(
+                "nonempty inbox returned no readable entries".into(),
+            ));
         }
         if all.len() != total as usize {
             debug!(
