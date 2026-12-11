@@ -4,13 +4,19 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use anyhow::Context;
 use chrono::{DateTime, Utc};
 use modem::{InboundSms, InboxRef, ModemError, ModemStatus, SendOutcome, SmsModem};
 use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
 use tokio::sync::{MutexGuard, watch};
+use tracing::Instrument;
 use utoipa::ToSchema;
 
+use crate::db;
 use crate::metrics as m;
+
+pub const PAUSE_SETTING: &str = "modem_pause";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -70,7 +76,7 @@ pub struct Paused;
 pub struct ModemHandle {
     modem: Arc<dyn SmsModem>,
     /// Held for the duration of every device interaction.
-    op_lock: tokio::sync::Mutex<()>,
+    op_lock: Arc<tokio::sync::Mutex<()>>,
     health: Mutex<Health>,
     pause: watch::Sender<PauseState>,
     op_timeout: Duration,
@@ -81,32 +87,36 @@ impl ModemHandle {
         let (pause_tx, _) = watch::channel(pause);
         let handle = Self {
             modem,
-            op_lock: tokio::sync::Mutex::new(()),
+            op_lock: Arc::new(tokio::sync::Mutex::new(())),
             health: Mutex::new(Health::default()),
             pause: pause_tx,
             op_timeout,
         };
-        handle.publish_pause_metric();
+        metrics::gauge!(m::MODEM_PAUSED).set(if handle.is_paused() { 1.0 } else { 0.0 });
         handle
     }
 
     pub fn is_paused(&self) -> bool {
-        let state = self.pause.borrow().clone();
-        if state.paused && !state.active(Utc::now()) {
-            // Timed pause elapsed.
-            self.pause.send_replace(PauseState::default());
-            metrics::gauge!(m::MODEM_PAUSED).set(0.0);
-            tracing::info!("pause expired, modem resumed");
-            return false;
-        }
-        state.paused
+        self.pause_state().paused
     }
 
     pub fn pause_state(&self) -> PauseState {
-        if self.is_paused() {
+        let state = self.pause.borrow().clone();
+        if state.paused && !state.active(Utc::now()) {
+            // Recheck under the watch lock so expiry cannot clear a newer pause.
+            if self.pause.send_if_modified(|state| {
+                if !state.paused || state.active(Utc::now()) {
+                    return false;
+                }
+                *state = PauseState::default();
+                metrics::gauge!(m::MODEM_PAUSED).set(0.0);
+                true
+            }) {
+                tracing::info!("pause expired, modem resumed");
+            }
             self.pause.borrow().clone()
         } else {
-            PauseState::default()
+            state
         }
     }
 
@@ -115,15 +125,47 @@ impl ModemHandle {
         self.pause.subscribe()
     }
 
+    /// Serializes persistent pause and resume with every modem operation.
+    pub async fn set_persisted_pause(
+        self: &Arc<Self>,
+        pool: &PgPool,
+        pause: PauseState,
+    ) -> anyhow::Result<()> {
+        // Waiting for the modem is cancellable. Once a transition starts, it
+        // owns the lock until both the database and modem have been updated.
+        let guard = self.op_lock.clone().lock_owned().await;
+        let modem = self.clone();
+        let pool = pool.clone();
+        tokio::spawn(
+            async move {
+                let _guard = guard;
+                db::set_setting(&pool, PAUSE_SETTING, &pause).await?;
+                let until = pause.until;
+                if modem.replace_pause(pause) {
+                    modem.release_after_pause(until).await;
+                } else {
+                    tracing::info!("modem resumed");
+                }
+                Ok(())
+            }
+            .in_current_span(),
+        )
+        .await
+        .context("modem pause transition task failed")?
+    }
+
     /// Waits for in-flight device calls, stops further ones and releases the
     /// device session.
     pub async fn pause(&self, until: Option<DateTime<Utc>>) {
         let _guard = self.op_lock.lock().await;
-        self.pause.send_replace(PauseState {
+        self.replace_pause(PauseState {
             paused: true,
             until,
         });
-        self.publish_pause_metric();
+        self.release_after_pause(until).await;
+    }
+
+    async fn release_after_pause(&self, until: Option<DateTime<Utc>>) {
         match tokio::time::timeout(self.op_timeout, self.modem.release()).await {
             Ok(Ok(())) => tracing::info!(?until, "modem paused, session released"),
             Ok(Err(e)) => tracing::warn!(error = %e, "modem paused, session release failed"),
@@ -132,13 +174,17 @@ impl ModemHandle {
     }
 
     pub fn resume(&self) {
-        self.pause.send_replace(PauseState::default());
-        self.publish_pause_metric();
+        self.replace_pause(PauseState::default());
         tracing::info!("modem resumed");
     }
 
-    fn publish_pause_metric(&self) {
-        metrics::gauge!(m::MODEM_PAUSED).set(if self.is_paused() { 1.0 } else { 0.0 });
+    fn replace_pause(&self, pause: PauseState) -> bool {
+        let active = pause.active(Utc::now());
+        self.pause.send_modify(|current| {
+            *current = if active { pause } else { PauseState::default() };
+            metrics::gauge!(m::MODEM_PAUSED).set(if active { 1.0 } else { 0.0 });
+        });
+        active
     }
 
     /// Exclusive access to the device, refused while paused.
