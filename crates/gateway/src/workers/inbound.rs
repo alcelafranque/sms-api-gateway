@@ -4,8 +4,9 @@
 //! Order: insert (one transaction, webhook deliveries included) → delete
 //! from the device → wake the webhook dispatcher. A crash between two steps
 //! loses nothing: messages still on the device are deduplicated on
-//! `(sender, device reception time, sha256(text))` at the next scan.
+//! `(sender, device reception time, sha256(text), occurrence)` at the next scan.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -122,9 +123,15 @@ impl InboundPoller {
 
         let mut tx = self.pool.begin().await?;
         let mut queued = false;
+        let mut occurrences = HashMap::new();
         let scanned_at = Utc::now();
         for sms in inbox {
             let from = self.policy.sender(&sms.from);
+            let body_sha256 = sha256(&sms.text);
+            let occurrence = occurrences
+                .entry((from.clone(), sms.received_at, body_sha256.clone()))
+                .or_insert(0i32);
+            *occurrence += 1;
             let reply_timestamp = self
                 .timezone
                 .from_local_datetime(&sms.received_at)
@@ -143,9 +150,9 @@ impl InboundPoller {
                 .await?;
             let inserted: Option<Message> = sqlx::query_as(&format!(
                 "INSERT INTO messages (id, app_id, direction, status, peer, body, body_sha256,
-                                       device_received_at, received_at, routed_by)
-                 VALUES ($1, $2, 'inbound', 'received', $3, $4, $5, $6, $7, $8)
-                 ON CONFLICT (peer, device_received_at, body_sha256)
+                                       device_received_at, received_at, routed_by, inbox_occurrence)
+                 VALUES ($1, $2, 'inbound', 'received', $3, $4, $5, $6, $7, $8, $9)
+                 ON CONFLICT (peer, device_received_at, body_sha256, inbox_occurrence)
                     WHERE direction = 'inbound' DO NOTHING
                  RETURNING {MESSAGE_COLUMNS}"
             ))
@@ -153,10 +160,11 @@ impl InboundPoller {
             .bind(app_id)
             .bind(&from)
             .bind(&sms.text)
-            .bind(sha256(&sms.text))
+            .bind(body_sha256)
             .bind(sms.received_at)
             .bind(device_time_to_utc(self.timezone, sms.received_at))
             .bind(routed_by)
+            .bind(*occurrence)
             .fetch_optional(&mut *tx)
             .await?;
             let Some(message) = inserted else {

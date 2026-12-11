@@ -233,13 +233,12 @@ The inbound poller runs every `inbound.poll_interval_secs`:
    unchanged unread count does not trigger a new scan.
 2. **List.** Read every inbox page. The NE200 reassembles long
    (concatenated) SMS itself, so each entry is a whole message.
-3. **Dedup and store.** In one transaction, insert each message with
-   `ON CONFLICT DO NOTHING` on the dedup key `(peer, device_received_at,
-   body_sha256)`: the sender as normalized by the gateway, the reception
-   time reported by the device, and the SHA-256 of the text. Device inbox
-   indexes are reused after deletion, so they cannot serve as a key. The
-   `message.received` webhook deliveries are inserted in the same
-   transaction.
+3. **Dedup and store.** Group entries by normalized sender, reported
+   reception time and text hash. Number the occurrences within each
+   group so multiple identical entries in one scan are all stored.
+   The gateway inserts the messages and their `message.received` webhook
+   deliveries in one transaction. Device indexes can be reused after
+   deletion.
 4. **Delete from the device** (when `inbound.delete_after_ingest` is true,
    the default), highest index first. Each deletion re-reads the inbox and
    only deletes an entry with the same sender, text and reception time, so
@@ -377,6 +376,7 @@ Outbound and inbound SMS in one table.
 | `attempts`, `last_error`, `next_attempt_at` | Outbound retry state. |
 | `send_attempted_at` | Outbound: when the worker claimed the latest attempt. |
 | `device_received_at`, `received_at` | Inbound: naive device time, and the same converted to UTC. |
+| `inbox_occurrence` | Inbound: occurrence within a fingerprint. |
 | `routed_by` | Inbound: `keyword`, `reply`, `default` or `none`. |
 | `sent_at` | Outbound: when the device sent or accepted the message. |
 | `body_purged_at` | Set by the retention job. |
