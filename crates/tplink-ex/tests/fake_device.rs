@@ -70,6 +70,8 @@ struct Device {
     /// selection, on the current session.
     box_loaded: bool,
     page: u32,
+    page_read_since_selection: bool,
+    deletes_after_page_read: u32,
     /// Current `DEV2_LTE_SMS_SENDNEWMSG.sendResult`: 1 at rest, 3 while
     /// sending, then `send_outcome`.
     send_result: &'static str,
@@ -457,10 +459,12 @@ fn execute(dev: &mut Device, op: &str, oid: &str, data: &Value) -> String {
             if let Some(page) = data.get("PageNumber") {
                 dev.page = page.as_str().unwrap().parse().unwrap();
                 dev.box_loaded |= dev.page == 0;
+                dev.page_read_since_selection = false;
             }
             ok
         }
         ("gl", "DEV2_LTE_SMS_RECVMSGENTRY") => {
+            dev.page_read_since_selection = true;
             let entries: Vec<String> = page_entries(dev)
                 .into_iter()
                 .enumerate()
@@ -495,6 +499,9 @@ fn execute(dev: &mut Device, op: &str, oid: &str, data: &Value) -> String {
         },
         ("do", "DEV2_LTE_SMS_RECVMSGENTRY") => match entry_at(dev, data) {
             Some(index) => {
+                if dev.page_read_since_selection {
+                    dev.deletes_after_page_read += 1;
+                }
                 dev.inbox.retain(|m| m.index != index);
                 ok
             }
@@ -794,6 +801,7 @@ async fn resolved_delete_targets_the_selected_message_and_logout_ends_the_sessio
         .unwrap()
         .unwrap();
     assert_eq!((deleted.index, deleted.location.page), (2, 2));
+    assert_eq!(dev.lock().unwrap().deletes_after_page_read, 1);
     assert_eq!(c.delete_sms_resolved(|_| None).await.unwrap(), None);
     let left: Vec<u32> = dev.lock().unwrap().inbox.iter().map(|m| m.index).collect();
     assert_eq!(left, vec![1, 3, 4, 5, 6, 7, 8, 9, 10]);

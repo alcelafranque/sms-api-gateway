@@ -454,23 +454,41 @@ impl Session {
         &mut self,
         select: &mut impl FnMut(&[InboxEntry]) -> Option<usize>,
     ) -> Result<Option<InboxEntry>> {
-        let mut entries = self
+        let entries = self
             .inbox()
             .await
             .map_err(|e| e.before_effect("cannot list the inbox, nothing deleted"))?;
-        let Some(i) = select(&entries).filter(|i| *i < entries.len()) else {
+        let Some(entry) = select(&entries).and_then(|i| entries.get(i)) else {
             return Ok(None);
         };
-        let entry = entries.swap_remove(i);
-        self.delete_at(&entry.location).await?;
-        Ok(Some(entry))
+        // A stack can change when selecting the page again. Use the stack
+        // reported by the last read, with no intervening page selection.
+        let page = self
+            .inbox_page(entry.location.page)
+            .await
+            .map_err(|e| e.before_effect("cannot confirm selected inbox entry, nothing deleted"))?;
+        let Some(confirmed) = page.into_iter().find(|candidate| {
+            candidate.index == entry.index
+                && candidate.from == entry.from
+                && candidate.content == entry.content
+                && candidate.received_time == entry.received_time
+        }) else {
+            return Err(Error::Protocol("selected inbox entry changed".into())
+                .before_effect("cannot confirm selected inbox entry, nothing deleted"));
+        };
+        self.delete_selected(&confirmed.location.stack).await?;
+        Ok(Some(confirmed))
     }
 
     async fn delete_at(&mut self, location: &EntryLocation) -> Result<()> {
         self.select_page(location.page)
             .await
             .map_err(|e| e.before_effect("cannot select inbox page, nothing deleted"))?;
-        let act = Act::new(crate::Operation::Do, ENTRY_OID).stack(location.stack.as_str());
+        self.delete_selected(&location.stack).await
+    }
+
+    async fn delete_selected(&mut self, stack: &str) -> Result<()> {
+        let act = Act::new(crate::Operation::Do, ENTRY_OID).stack(stack);
         self.act(&act).await.map(|_| ())
     }
 }
@@ -537,7 +555,9 @@ impl Client {
     }
 
     /// Lists the inbox, lets `select` pick the entry to delete (or none),
-    /// and deletes it, all on the same session. Returns the deleted entry.
+    /// and confirms its identity on the selected page before deleting it.
+    /// Returns the deleted entry. Confirmation and deletion are separate
+    /// device requests, so the inbox can still change between them.
     ///
     /// If the session is rejected before the delete executes, the whole
     /// sequence (listing included) runs again after re-login, so the
