@@ -271,9 +271,15 @@ most one app, by the first rule that matches:
    `RDV`). Keywords are exact words, not prefixes, and are stored
    upper-case. Keep them unique across apps: if two apps share a keyword,
    which one wins is unspecified.
-2. **Reply correlation.** An enabled app sent an SMS to this number within
-   `inbound.reply_window_hours` (outbound status `sending`, `sent`,
-   `submitted` or `unknown`). The most recent sender wins.
+2. **Reply correlation.** Find the most recent attempt to send to this
+   number from an enabled app, within `inbound.reply_window_hours` before
+   the inbound SMS arrived (outbound status `sending`, `sent`,
+   `submitted` or `unknown`). Historical rows without an attempt time
+   use `sent_at` if available. A current attempt begins when the worker
+   claims it, before the modem call. This is a timing heuristic for
+   routing. An attempt later than the device timestamp
+   is ineligible, including one in the same second when the device reports
+   whole seconds. An ambiguous or future reception time skips this rule.
 3. **Default.** `inbound.default_app`, if set and enabled.
 
 The rule that matched is stored in `routed_by` (`keyword`, `reply`,
@@ -369,6 +375,7 @@ Outbound and inbound SMS in one table.
 | `client_ref` | Free-form reference supplied by the app. |
 | `idempotency_key`, `request_hash` | Unique per app; the hash of `[to, text, client_ref]` detects a key reused for a different request. |
 | `attempts`, `last_error`, `next_attempt_at` | Outbound retry state. |
+| `send_attempted_at` | Outbound: when the worker claimed the latest attempt. |
 | `device_received_at`, `received_at` | Inbound: naive device time, and the same converted to UTC. |
 | `routed_by` | Inbound: `keyword`, `reply`, `default` or `none`. |
 | `sent_at` | Outbound: when the device sent or accepted the message. |
@@ -377,7 +384,7 @@ Outbound and inbound SMS in one table.
 Notable indexes: the idempotency key (unique, per app), the inbound dedup
 key (unique, inbound only), the outbound queue (partial, `queued`), stale
 sends (partial, `sending`), per-app listing `(app_id, created_at, id)`, and
-reply correlation `(peer, created_at)` on outbound rows.
+reply correlation by peer and attempt time on outbound rows.
 
 ### `webhook_deliveries` and `webhook_attempts`
 

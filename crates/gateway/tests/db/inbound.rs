@@ -5,6 +5,7 @@ use gateway::config::InboundConfig;
 use gateway::modem_ctl::ModemHandle;
 use gateway::phone::NumberPolicy;
 use gateway::workers::inbound::{InboundPoller, PollState};
+use gateway::workers::outbound::OutboundWorker;
 use modem::SmsModem;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -44,14 +45,30 @@ async fn routes_by_keyword_then_reply_then_default(pool: PgPool) {
     let (otp, _) = create_app(&pool, "otp", hook, &[], false).await;
     let (catchall, _) = create_app(&pool, "catchall", hook, &[], false).await;
     let replied = queue(&pool, otp.id, "+33612345678", "your code").await;
-    sqlx::query("UPDATE messages SET status = 'sent' WHERE id = $1")
+    // Queue age must not shorten the reply window after the modem sends.
+    sqlx::query("UPDATE messages SET created_at = now() - interval '30 days' WHERE id = $1")
         .bind(replied.id)
         .execute(&pool)
         .await
         .unwrap();
 
-    let (dev, handle) = modem();
-    let poller = poller(
+    let dev = Arc::new(DevModem::new(chrono_tz::UTC));
+    let handle = Arc::new(ModemHandle::new(
+        dev.clone(),
+        Default::default(),
+        std::time::Duration::from_secs(5),
+    ));
+    OutboundWorker {
+        pool: pool.clone(),
+        modem: handle.clone(),
+        config: config().outbound,
+        wake: wake(),
+        webhook_wake: wake(),
+    }
+    .step()
+    .await
+    .unwrap();
+    let mut poller = poller(
         &pool,
         &handle,
         InboundConfig {
@@ -59,6 +76,7 @@ async fn routes_by_keyword_then_reply_then_default(pool: PgPool) {
             ..InboundConfig::default()
         },
     );
+    poller.timezone = chrono_tz::UTC;
     // The keyword wins over the reply correlation.
     dev.inject_inbound("+33612345678", "rdv demain 10h");
     // National format: normalized before correlation.
@@ -86,13 +104,13 @@ async fn routes_by_keyword_then_reply_then_default(pool: PgPool) {
         ]
     );
     assert_eq!(device_inbox(&dev).await, 0, "ingested messages are deleted");
-    let received: Vec<Uuid> = deliveries(&pool)
+    let received_events: Vec<Uuid> = deliveries(&pool)
         .await
         .into_iter()
         .filter(|d| d.0 == "message.received")
         .map(|d| d.1)
         .collect();
-    assert_eq!(received, [agenda.id, otp.id, catchall.id]);
+    assert_eq!(received_events, [agenda.id, otp.id, catchall.id]);
 
     // Without a default app, unmatched messages are only stored.
     let store_only = self::poller(&pool, &handle, InboundConfig::default());
@@ -103,7 +121,7 @@ async fn routes_by_keyword_then_reply_then_default(pool: PgPool) {
         .unwrap();
     let last = inbound(&pool).await.pop().unwrap();
     assert_eq!((last.2, last.3.as_str()), (None, "none"));
-    assert_eq!(deliveries(&pool).await.len(), 3);
+    assert_eq!(deliveries(&pool).await.len(), 4);
 }
 
 #[sqlx::test(migrator = "gateway::db::MIGRATOR")]

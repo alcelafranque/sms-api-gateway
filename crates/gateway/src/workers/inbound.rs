@@ -122,13 +122,21 @@ impl InboundPoller {
 
         let mut tx = self.pool.begin().await?;
         let mut queued = false;
+        let scanned_at = Utc::now();
         for sms in inbox {
             let from = self.policy.sender(&sms.from);
+            let reply_timestamp = self
+                .timezone
+                .from_local_datetime(&sms.received_at)
+                .single()
+                .map(|at| at.with_timezone(&Utc))
+                .filter(|at| *at <= scanned_at);
             let (app_id, routed_by) = self
                 .route(
                     &mut tx,
                     &from,
                     &sms.text,
+                    reply_timestamp,
                     &keyword_apps,
                     default_app.as_ref(),
                 )
@@ -173,6 +181,7 @@ impl InboundPoller {
         conn: &mut PgConnection,
         from: &str,
         text: &str,
+        received_at: Option<DateTime<Utc>>,
         keyword_apps: &[App],
         default_app: Option<&App>,
     ) -> sqlx::Result<(Option<Uuid>, &'static str)> {
@@ -183,12 +192,14 @@ impl InboundPoller {
             "SELECT m.app_id FROM messages m JOIN apps a ON a.id = m.app_id
              WHERE m.direction = 'outbound' AND m.peer = $1 AND a.enabled
                AND m.status IN ('sent', 'submitted', 'unknown', 'sending')
-               AND m.created_at > now() - make_interval(hours => $2)
-             ORDER BY m.created_at DESC
+               AND COALESCE(m.send_attempted_at, m.sent_at) <= $3::timestamptz
+               AND COALESCE(m.send_attempted_at, m.sent_at) > $3::timestamptz - make_interval(hours => $2)
+             ORDER BY COALESCE(m.send_attempted_at, m.sent_at) DESC, m.id DESC
              LIMIT 1",
         )
         .bind(from)
         .bind(i32::try_from(self.config.reply_window_hours).unwrap_or(i32::MAX))
+        .bind(received_at)
         .fetch_optional(&mut *conn)
         .await?;
         if let Some(app_id) = replied {

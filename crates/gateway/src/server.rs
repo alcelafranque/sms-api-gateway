@@ -33,7 +33,7 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     let (modem, dev): (Arc<dyn SmsModem>, Option<Arc<DevModem>>) = match modem_config.kind {
         ModemKind::Mock => {
             tracing::warn!("using the mock modem: no SMS will actually be sent");
-            let dev = Arc::new(DevModem::default());
+            let dev = Arc::new(DevModem::new(modem_config.timezone()));
             (dev.clone(), Some(dev))
         }
         ModemKind::Tplink => {
