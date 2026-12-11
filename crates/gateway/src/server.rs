@@ -62,6 +62,22 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     let outbound_wake = Arc::new(Notify::new());
     let webhook_wake = Arc::new(Notify::new());
     let shutdown = CancellationToken::new();
+    let dispatcher = Dispatcher::new(pool.clone(), config.webhooks.clone(), webhook_wake.clone())?;
+
+    // Finish binding before starting anything that can claim or send an SMS.
+    let metrics_listener = if let Some(addr) = config.metrics.listen {
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("cannot listen on {addr}"))?;
+        Some((addr, listener))
+    } else {
+        None
+    };
+    let addr = config.server.listen;
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("cannot listen on {addr}"))?;
+
     let mut tasks = JoinSet::new();
 
     tasks.spawn(
@@ -85,10 +101,7 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
         }
         .run(shutdown.clone()),
     );
-    tasks.spawn(
-        Dispatcher::new(pool.clone(), config.webhooks.clone(), webhook_wake.clone())?
-            .run(shutdown.clone()),
-    );
+    tasks.spawn(dispatcher.run(shutdown.clone()));
     tasks.spawn(workers::status_refresher(
         modem.clone(),
         Duration::from_secs(modem_config.status_interval_secs.max(5)),
@@ -117,23 +130,16 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     };
 
     let mut servers = JoinSet::new();
-    if let Some(addr) = config.metrics.listen {
-        let listener = tokio::net::TcpListener::bind(addr)
-            .await
-            .with_context(|| format!("cannot listen on {addr}"))?;
+    if let Some((addr, metrics_listener)) = metrics_listener {
         tracing::info!(%addr, "metrics listening");
         let router = api::metrics_router(state.clone());
         let token = shutdown.clone();
         servers.spawn(async move {
-            axum::serve(listener, router)
+            axum::serve(metrics_listener, router)
                 .with_graceful_shutdown(token.cancelled_owned())
                 .await
         });
     }
-    let addr = config.server.listen;
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("cannot listen on {addr}"))?;
     tracing::info!(%addr, "API listening");
     let router = api::router(state, config.metrics.listen.is_none());
     let token = shutdown.clone();
