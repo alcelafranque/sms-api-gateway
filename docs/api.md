@@ -476,7 +476,8 @@ Delivery rules:
   process asynchronously.
 - Retries follow `webhooks.retry_schedule_secs` (default 10 s, 1 min,
   10 min, then every hour) until `webhooks.max_age_secs` (24 h) after the
-  event was created, then the event is abandoned.
+  event was created, then the event is abandoned. The first attempt is
+  still made if the dispatcher starts after this deadline.
 - Delivery is at least once, and not ordered: deduplicate on the event id
   and rely on `data.status` and `data.updated_at` rather than on arrival
   order.
