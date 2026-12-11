@@ -9,11 +9,10 @@ use super::AppState;
 use super::auth::{AdminApp, AuthApp};
 use super::error::{ApiError, ErrorBody, Json, Query};
 use crate::config::ModemKind;
-use crate::db;
 use crate::messages;
 use crate::modem_ctl::{PauseState, SessionInfo};
 
-pub const PAUSE_SETTING: &str = "modem_pause";
+pub use crate::modem_ctl::PAUSE_SETTING;
 
 #[derive(Serialize, ToSchema)]
 pub struct ModemInfo {
@@ -117,8 +116,8 @@ pub async fn status(
 #[serde(deny_unknown_fields)]
 #[into_params(parameter_in = Query)]
 pub struct PauseParams {
-    /// Resume automatically after this many seconds (default: stay paused
-    /// until `POST /v1/modem/resume`).
+    /// Resume automatically after this many seconds, including any time spent
+    /// waiting for the modem (default: stay paused until `POST /v1/modem/resume`).
     pub duration_secs: Option<u64>,
 }
 
@@ -127,6 +126,8 @@ pub struct PauseParams {
 /// Waits for the in-flight device call, stops sending and polling, and
 /// releases the device session so the device web UI can be used. Queued
 /// messages stay queued. The pause survives restarts.
+/// A timeout while waiting for the modem leaves the pause unchanged.
+/// Once the transition begins, it continues independently of the HTTP request.
 #[utoipa::path(
     post,
     path = "/v1/modem/pause",
@@ -150,7 +151,7 @@ pub async fn pause(
             i64::try_from(s)
                 .ok()
                 .and_then(chrono::Duration::try_seconds)
-                .map(|d| Utc::now() + d)
+                .and_then(|d| Utc::now().checked_add_signed(d))
                 .ok_or_else(|| ApiError::bad_request("duration_secs out of range"))
         })
         .transpose()?;
@@ -158,9 +159,8 @@ pub async fn pause(
         paused: true,
         until,
     };
-    db::set_setting(&state.pool, PAUSE_SETTING, &pause).await?;
     tracing::info!(app = %app.name, ?until, "pause requested");
-    state.modem.pause(until).await;
+    state.modem.set_persisted_pause(&state.pool, pause).await?;
     Ok(Json(modem_info(&state).await?))
 }
 
@@ -180,8 +180,10 @@ pub async fn resume(
     State(state): State<AppState>,
     AdminApp(app): AdminApp,
 ) -> Result<Json<ModemInfo>, ApiError> {
-    db::set_setting(&state.pool, PAUSE_SETTING, &PauseState::default()).await?;
     tracing::info!(app = %app.name, "resume requested");
-    state.modem.resume();
+    state
+        .modem
+        .set_persisted_pause(&state.pool, PauseState::default())
+        .await?;
     Ok(Json(modem_info(&state).await?))
 }

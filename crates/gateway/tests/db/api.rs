@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
@@ -15,22 +16,23 @@ use tower::ServiceExt;
 
 use crate::{config, create_app, modem, wake};
 
-fn router(pool: &PgPool) -> Router {
+fn app_state(pool: &PgPool) -> AppState {
     let config = config();
     let (dev, handle) = modem();
-    api::router(
-        AppState {
-            pool: pool.clone(),
-            policy: Arc::new(NumberPolicy::new(&config.validation)),
-            config: Arc::new(config),
-            modem: handle,
-            modem_kind: ModemKind::Mock,
-            dev: Some(dev),
-            metrics: PrometheusBuilder::new().build_recorder().handle(),
-            outbound_wake: wake(),
-        },
-        true,
-    )
+    AppState {
+        pool: pool.clone(),
+        policy: Arc::new(NumberPolicy::new(&config.validation)),
+        config: Arc::new(config),
+        modem: handle,
+        modem_kind: ModemKind::Mock,
+        dev: Some(dev),
+        metrics: PrometheusBuilder::new().build_recorder().handle(),
+        outbound_wake: wake(),
+    }
+}
+
+fn router(pool: &PgPool) -> Router {
+    api::router(app_state(pool), true)
 }
 
 async fn call(
@@ -267,4 +269,69 @@ async fn modem_control_requires_admin_and_persists(pool: PgPool) {
         (status, info["paused"].as_bool()),
         (StatusCode::OK, Some(false))
     );
+}
+
+#[sqlx::test(migrator = "gateway::db::MIGRATOR")]
+async fn pause_timing_out_while_waiting_for_the_modem_leaves_state_unchanged(pool: PgPool) {
+    let (_, admin) = create_app(&pool, "ops", None, &[], true).await;
+    let mut state = app_state(&pool);
+    Arc::make_mut(&mut state.config).server.request_timeout_secs = 1;
+    let modem = state.modem.clone();
+    let router = api::router(state, true);
+
+    let session = modem.session().await.unwrap();
+    let (status, _, _) = call(
+        &router,
+        Method::POST,
+        "/v1/modem/pause",
+        Some(&admin),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
+    drop(session);
+
+    let stored: Option<PauseState> = gateway::db::get_setting(&pool, api::modem::PAUSE_SETTING)
+        .await
+        .unwrap();
+    assert_eq!(stored.unwrap_or_default(), modem.pause_state());
+    assert!(!modem.is_paused());
+}
+
+#[sqlx::test(migrator = "gateway::db::MIGRATOR")]
+async fn pause_completes_when_the_http_request_times_out_during_persistence(pool: PgPool) {
+    let (_, admin) = create_app(&pool, "ops", None, &[], true).await;
+    let mut state = app_state(&pool);
+    Arc::make_mut(&mut state.config).server.request_timeout_secs = 1;
+    let mut pause = state.modem.subscribe_pause();
+    let router = api::router(state, true);
+
+    // Let the transition take the modem lock, but block its database write
+    // until the request reaches its HTTP timeout.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE gateway_settings IN SHARE MODE")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let (status, _, _) = call(
+        &router,
+        Method::POST,
+        "/v1/modem/pause",
+        Some(&admin),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
+    tx.commit().await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), pause.wait_for(|state| state.paused))
+        .await
+        .unwrap()
+        .unwrap();
+    let stored: Option<PauseState> = gateway::db::get_setting(&pool, api::modem::PAUSE_SETTING)
+        .await
+        .unwrap();
+    assert_eq!(stored.as_ref(), Some(&*pause.borrow()));
 }

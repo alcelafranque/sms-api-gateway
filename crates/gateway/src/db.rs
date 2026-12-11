@@ -41,13 +41,24 @@ pub async fn get_setting<T: DeserializeOwned>(
 }
 
 pub async fn set_setting<T: Serialize>(pool: &PgPool, key: &str, value: &T) -> anyhow::Result<()> {
+    let value = serde_json::to_value(value)?;
+    let mut tx = pool.begin().await?;
+    // The modem lock is held during this write. A contended database lock
+    // must not stall device access or shutdown indefinitely.
+    sqlx::query(
+        "SELECT set_config('lock_timeout', '5s', true),
+                set_config('statement_timeout', '10s', true)",
+    )
+    .execute(&mut *tx)
+    .await?;
     sqlx::query(
         "INSERT INTO gateway_settings (key, value) VALUES ($1, $2)
          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
     )
     .bind(key)
-    .bind(serde_json::to_value(value)?)
-    .execute(pool)
+    .bind(value)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }

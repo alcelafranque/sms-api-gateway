@@ -360,8 +360,11 @@ Admin apps only. Pausing waits for the in-flight device call, stops all
 device access and logs out from the device, so that someone can use its web
 UI. Queued messages stay queued; inbound SMS stay on the device until
 resume. The pause survives restarts. With `duration_secs`, the modem resumes
-on its own after that many seconds. Both return the [status](#status)
-object.
+on its own after that many seconds, including time spent waiting for the
+modem. Both return the [status](#status) object. If a request times out while
+waiting for the modem, it leaves the pause state unchanged. Once the
+transition begins, it continues independently of the HTTP request. After a
+`408`, check the modem status to see whether the transition took effect.
 
 ```sh
 curl -sS -X POST 'http://localhost:8080/v1/modem/pause?duration_secs=900' \
