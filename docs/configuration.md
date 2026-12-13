@@ -41,6 +41,7 @@ SMS_GATEWAY__DATABASE__URL=postgres://sms:secret@db:5432/sms
 SMS_GATEWAY__MODEM__KIND=tplink
 SMS_GATEWAY__MODEM__TPLINK__URL=http://192.168.254.1
 SMS_GATEWAY__MODEM__TPLINK__PASSWORD=secret
+SMS_GATEWAY__MODEM__TPLINK__KEEP_SENT_MESSAGES=true
 SMS_GATEWAY__OUTBOUND__MAX_ATTEMPTS=3
 SMS_GATEWAY__INBOUND__DELETE_AFTER_INGEST=false
 SMS_GATEWAY__VALIDATION__ALLOWED_PREFIXES='["+33", "+32"]'
@@ -120,6 +121,25 @@ Required when `kind = "tplink"`.
 | `variant` | `"auto"` | Session cipher: `auto` (detect at login), `cbc`, `gcm` or `gcm_oaep`. The NE200-Outdoor v1 uses `cbc`; setting it skips detection. |
 | `timeout_secs` | `30` | HTTP request timeout (connect timeout: the same, capped at 10 s). |
 | `accept_invalid_certs` | `false` | Accept a self-signed certificate when `url` is `https`. |
+| `keep_sent_messages` | `false` | Leave the device's "save sent messages" setting as it is. By default the gateway turns it off; see below. |
+
+When its "save sent messages" setting (`saveSentMsg`) is on, the device
+keeps a copy of every SMS it sends in its sent box, which nothing empties:
+the copies fill the device's message storage over time. The gateway already
+stores every sent message in PostgreSQL, so it turns the setting off at the
+start of each device session, on its first status read (unread count or
+radio status). That costs one extra request per session when the setting is
+already off, and turns it off again if someone turned it back on in the web
+UI. A device that refuses the change or does not have the setting gets a
+single warning in the logs; sending and receiving are not affected. Set
+`keep_sent_messages = true`
+(`SMS_GATEWAY__MODEM__TPLINK__KEEP_SENT_MESSAGES=true`) to leave the
+setting untouched.
+
+Messages already in the sent box are not deleted: delete them once from the
+web UI, with the gateway [paused](api.md#pause-and-resume). The setting is
+not verified on hardware yet; see
+[ne200-protocol.md](ne200-protocol.md#sms-settings).
 
 ### `[outbound]`
 

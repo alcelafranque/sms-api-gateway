@@ -3,7 +3,9 @@
 //!
 //! One device session is shared by every call and access is serialized
 //! behind an async mutex: the device accepts a single administrator session
-//! at a time. Login is lazy and renewed transparently by `tplink-ex`.
+//! at a time. Login is lazy and renewed transparently by `tplink-ex`, which
+//! also turns off the device's copy of sent SMS on each new session unless
+//! [`TplinkConfig::keep_sent_messages`] is set.
 
 use std::fmt;
 use std::time::Duration;
@@ -46,6 +48,12 @@ pub struct TplinkConfig {
     /// Accept self-signed certificates when `url` is HTTPS.
     #[serde(default)]
     pub accept_invalid_certs: bool,
+    /// Leave the device setting that keeps a copy of every sent SMS
+    /// (`saveSentMsg`) untouched. By default it is turned off at the first
+    /// status read of each session: sent messages are stored by the caller,
+    /// and nothing empties the device's sent box.
+    #[serde(default)]
+    pub keep_sent_messages: bool,
 }
 
 fn default_username() -> String {
@@ -65,6 +73,7 @@ impl fmt::Debug for TplinkConfig {
             .field("variant", &self.variant)
             .field("timeout_secs", &self.timeout_secs)
             .field("accept_invalid_certs", &self.accept_invalid_certs)
+            .field("keep_sent_messages", &self.keep_sent_messages)
             .finish()
     }
 }
@@ -89,6 +98,7 @@ impl TplinkModem {
         cfg.timeout = timeout;
         cfg.connect_timeout = timeout.min(Duration::from_secs(10));
         cfg.accept_invalid_certs = config.accept_invalid_certs;
+        cfg.save_sent_messages = (!config.keep_sent_messages).then_some(false);
         let client = Client::new(cfg).map_err(|e| {
             ModemError::Unavailable(format!("invalid TP-Link configuration: {}", e.detailed()))
         })?;
@@ -380,9 +390,21 @@ mod tests {
             variant: CipherVariant::Auto,
             timeout_secs: default_timeout_secs(),
             accept_invalid_certs: false,
+            keep_sent_messages: false,
         };
-        assert!(TplinkModem::new(cfg.clone()).is_ok());
         assert!(!format!("{cfg:?}").contains("secret"));
+        // The device's copy of sent SMS is turned off unless kept.
+        let save_sent = |keep_sent_messages| {
+            let cfg = TplinkConfig {
+                keep_sent_messages,
+                ..cfg.clone()
+            };
+            let modem = TplinkModem::new(cfg).unwrap();
+            let client = modem.client.try_lock().unwrap();
+            client.config().save_sent_messages
+        };
+        assert_eq!(save_sent(false), Some(false));
+        assert_eq!(save_sent(true), None);
         let bad = TplinkConfig {
             url: "not a url".into(),
             ..cfg

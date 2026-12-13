@@ -116,6 +116,18 @@ and logs in again once, transparently, when the device rejects the session
 encrypted with the session key). It never re-sends a non-idempotent act (SMS
 submission, delete) whose outcome is unknown.
 
+The device can keep a copy of every SMS it sends in a sent box that nothing
+empties. The gateway stores sent messages itself, so unless
+`modem.tplink.keep_sent_messages` is set, the client turns that setting
+(`saveSentMsg`) off once per session: after the first successful status
+read (unread count or radio status), it reads the setting, writes it only
+when it is on, and reads it again to confirm. A session where it is already
+off costs one extra read, and a setting turned back on through the web UI
+is turned off again by the next session. The check is best effort: its
+failures are logged (a refusal or a missing setting with a single warning),
+never returned, and a transient failure leaves it to the next status read.
+Sends never trigger it, so it cannot change a send's outcome.
+
 ### Error model
 
 `SmsModem` methods return a `ModemError` with four kinds. The kind, not
