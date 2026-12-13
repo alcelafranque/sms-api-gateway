@@ -246,8 +246,7 @@ Replies, once decrypted:
    At rest the value stays at the last result. Observed sequences: `["3",
    "1"]` in about 0.7 s for a short message, `["3", "3", "1"]` in about
    1.2 s for a 355-character message. The first read after the `so`
-   already returned `3`; the web UI trusts the first value it reads, and so
-   does the driver.
+   already returned `3`. The web UI trusts the first value it reads.
 
 `DEV2_LTE_NET_STATUS.smsSendResult`, where MR-family firmwares report the
 send result, does not exist on this firmware (errorcode 9003).
@@ -255,8 +254,28 @@ send result, does not exist on this firmware (errorcode 9003).
 The driver reads `sendResult` once before submitting. That read also proves
 the session is alive, so an expired session is detected and renewed
 *before* the message is submitted rather than after. After the `so`, it
-polls for up to 20 s; without a terminal value it reports the message as
-"submitted" rather than sent.
+polls for up to 20 s, starting right away.
+
+Unlike the web UI, the driver does not trust the first value it reads.
+Since the value stays at the last result at rest, a read made before the
+firmware picks up the new message would still show the result of the
+previous send (not observed so far, but nothing rules it out). A `2` left by
+a busy modem would then make a message that is being sent look not sent,
+and submitting it again would deliver it twice. A value only counts once
+`sendResult` has been seen to leave a settled value (the pre-send read, then
+each poll), which only a new send makes it do. Leaving `3` proves nothing,
+since an earlier send may be finishing. Without a result that can be
+attributed to the message within 20 s, the driver reports it as "submitted"
+rather than sent.
+
+| At rest | Read after the `so` | Driver |
+|---|---|---|
+| `1` | `3`, `1` | sent |
+| `2` | `1` | sent |
+| `2` | `2`, `3`, `1` | sent |
+| `1` | `3`, `2` | busy |
+| `2` | `2`, `2`... for 20 s | submitted |
+| `1` | `1`, `1`... for 20 s | submitted |
 
 ### Text encoding
 
@@ -341,6 +360,8 @@ Seen in the web UI but not used by the driver:
 ## Open questions
 
 - Idle timeout of a session.
+- Whether `sendResult` can still show the previous result right after the
+  `so`, and whether a busy modem goes through `3` before reporting `2`.
 - Capacity of the inbox (new SMS are lost once it is full).
 - Delivery reports (`INCLUDE_SMS_RECEIPT`).
 - The SNR unit.

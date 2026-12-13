@@ -72,14 +72,19 @@ struct Device {
     page: u32,
     page_read_since_selection: bool,
     deletes_after_page_read: u32,
-    /// Current `DEV2_LTE_SMS_SENDNEWMSG.sendResult`: 1 at rest, 3 while
-    /// sending, then `send_outcome`.
+    /// Current `DEV2_LTE_SMS_SENDNEWMSG.sendResult`: the last result at
+    /// rest; after a send, unchanged for `stale_polls` reads, then 3 for
+    /// `sending_polls` reads, then `send_outcome`.
     send_result: &'static str,
     /// Final `sendResult` of a send: 1 = sent, 2 = modem busy, 0 = failed.
     send_outcome: &'static str,
+    /// Reads after a send still answering the previous result, before the
+    /// firmware picks up the new message.
+    stale_polls: u32,
     /// Reads answering "3" after a send before `send_outcome` shows up.
     sending_polls: u32,
-    polls_since_send: u32,
+    /// `sendResult` reads since the last send, until its outcome shows up.
+    polls_since_send: Option<u32>,
     /// Firmware without a `sendResult` attribute.
     no_send_result: bool,
     /// Sent messages: recipient and `textContent` as received on the wire.
@@ -423,11 +428,15 @@ fn execute(dev: &mut Device, op: &str, oid: &str, data: &Value) -> String {
             "stack": "1,0,0,0,0,0"
         })),
         ("go", "DEV2_LTE_SMS_SENDNEWMSG") => {
-            if dev.send_result == "3" {
-                if dev.polls_since_send >= dev.sending_polls {
+            if let Some(n) = dev.polls_since_send {
+                if n >= dev.stale_polls + dev.sending_polls {
                     dev.send_result = dev.send_outcome;
+                    dev.polls_since_send = None;
                 } else {
-                    dev.polls_since_send += 1;
+                    if n >= dev.stale_polls {
+                        dev.send_result = "3";
+                    }
+                    dev.polls_since_send = Some(n + 1);
                 }
             }
             let (to, text) = dev.sent.last().cloned().unwrap_or_default();
@@ -511,8 +520,7 @@ fn execute(dev: &mut Device, op: &str, oid: &str, data: &Value) -> String {
             let to = data["to"].as_str().unwrap().to_owned();
             dev.sent
                 .push((to, data["textContent"].as_str().unwrap().to_owned()));
-            dev.send_result = "3";
-            dev.polls_since_send = 0;
+            dev.polls_since_send = Some(0);
             ok
         }
         _ => UNSUPPORTED.into(),
@@ -704,25 +712,59 @@ async fn send_rejected_before_execution_is_submitted_once_after_relogin() {
 }
 
 #[tokio::test]
-async fn send_status_follows_the_first_final_send_result() {
+async fn send_status_follows_the_first_result_attributable_to_the_send() {
+    // (sendResult at rest, stale reads, "3" reads, outcome, status, observed)
     let cases = [
-        ("1", 1, SendStatus::Sent, &["3", "1"][..]),
-        ("2", 2, SendStatus::Busy, &["3", "3", "2"][..]),
-        // Already final at the first read, which comes right after the send.
-        ("0", 0, SendStatus::Failed, &["0"][..]),
+        ("1", 0, 1, "1", SendStatus::Sent, &["3", "1"][..]),
+        ("1", 0, 2, "2", SendStatus::Busy, &["3", "3", "2"][..]),
+        // Already final at the first read, which comes right after the send:
+        // it differs from the value at rest, so it belongs to this send.
+        ("1", 0, 0, "0", SendStatus::Failed, &["0"][..]),
+        ("2", 0, 0, "1", SendStatus::Sent, &["1"][..]),
+        // The first reads still show the result of the previous send.
+        ("1", 1, 1, "1", SendStatus::Sent, &["1", "3", "1"][..]),
+        ("2", 1, 1, "1", SendStatus::Sent, &["2", "3", "1"][..]),
+        ("0", 2, 1, "1", SendStatus::Sent, &["0", "0", "3", "1"][..]),
+        ("2", 1, 0, "1", SendStatus::Sent, &["2", "1"][..]),
     ];
-    for (outcome, sending_polls, status, observed) in cases {
+    for (rest, stale_polls, sending_polls, outcome, status, observed) in cases {
         let mut d = device(SessionMode::Gcm, 0);
-        d.send_outcome = outcome;
+        d.send_result = rest;
+        d.stale_polls = stale_polls;
         d.sending_polls = sending_polls;
+        d.send_outcome = outcome;
         let (url, dev) = spawn(d).await;
         let mut c = client(&url, PASSWORD);
         let report = c.send_sms("+33612345678", "hi").await.unwrap();
-        assert_eq!(report.status, status, "{outcome}");
+        assert_eq!(report.status, status, "{rest} {observed:?}");
+        assert_eq!(report.baseline.as_deref(), Some(rest));
         assert_eq!(report.observed, observed);
         let d = dev.lock().unwrap();
         assert_eq!((d.sent.len(), d.send_result), (1, outcome));
     }
+}
+
+#[tokio::test]
+async fn busy_result_left_by_a_previous_send_is_not_reported_again() {
+    let mut d = device(SessionMode::Gcm, 0);
+    d.sending_polls = 1;
+    d.send_outcome = "2";
+    let (url, dev) = spawn(d).await;
+    let mut c = client(&url, PASSWORD);
+    let first = c.send_sms("+33612345678", "hi").await.unwrap();
+    assert_eq!(first.status, SendStatus::Busy);
+    assert_eq!(first.observed, ["3", "2"]);
+    // The next submission is accepted, but `sendResult` still reads the "2"
+    // left by the first one for the whole polling window. Reporting it as
+    // busy would make the caller submit the message again, although it may
+    // have been sent.
+    dev.lock().unwrap().stale_polls = u32::MAX / 2;
+    let second = c.send_sms("+33612345678", "hi").await.unwrap();
+    assert_eq!(second.status, SendStatus::Submitted);
+    assert_eq!(second.baseline.as_deref(), Some("2"));
+    assert!(second.observed.len() > 1, "{:?}", second.observed);
+    assert!(second.observed.iter().all(|v| v == "2"));
+    assert_eq!(dev.lock().unwrap().sent.len(), 2);
 }
 
 #[tokio::test]

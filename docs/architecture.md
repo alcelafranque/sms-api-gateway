@@ -122,7 +122,7 @@ the message, drives every retry decision:
 
 | Kind | Meaning | Examples with the TP-Link backend |
 |---|---|---|
-| `Unavailable` | Nothing was executed; retrying is safe. | Device unreachable, login failed (including a wrong password), session rejected twice, pre-send session check failed, device modem busy (`sendResult` 2). |
+| `Unavailable` | Nothing was executed; retrying is safe. | Device unreachable, login failed (including a wrong password), session rejected twice, pre-send session check failed, device modem busy (`sendResult` 2 for this send). |
 | `Unknown` | The request may have been executed. | Transport error or timeout after the send request left, HTTP 5xx or an unreadable reply to the send act, gateway safety timeout during a send. |
 | `Rejected` | The device refused the request; retrying will not help. | `errorcode` on the send act, `sendResult` 0 (failed). |
 | `Protocol` | The device answered something the driver does not understand. | Unexpected HTTP status, malformed JSON. |
@@ -159,7 +159,7 @@ stateDiagram-v2
 | `queued` | Waiting for its first attempt or for a scheduled retry (`next_attempt_at`). | none |
 | `sending` | Claimed by the worker; the device call is in progress. | none |
 | `sent` | The device reported the message as sent (`sendResult` 1). | `message.sent` |
-| `submitted` | The device accepted the message but gave no usable result within the polling window (about 20 s). | `message.sent` |
+| `submitted` | The device accepted the message but gave no usable result within the polling window (about 20 s): none at all, or only one that cannot be told apart from the result of a previous send. | `message.sent` |
 | `failed` | The device refused it, or every attempt found the device unavailable. | `message.failed` |
 | `unknown` | The outcome cannot be known. Never re-sent automatically. | `message.unknown` |
 
@@ -216,9 +216,16 @@ progress is never reaped.
 After the `so DEV2_LTE_SMS_SENDNEWMSG` act, the driver polls
 `DEV2_LTE_SMS_SENDNEWMSG.sendResult` every 500 ms for up to 20 s, as the web
 UI does: `3` means sending, `1` sent, `2` modem busy (the message was not
-sent, which maps to `Unavailable` and is retried), `0` failed. If the
-attribute is missing, the value does not settle in time, or polling fails,
-the message is `submitted`. See
+sent, which maps to `Unavailable` and is retried), `0` failed.
+
+The attribute keeps the last result until the firmware picks up the new
+message, so the first reads may show the result of the previous send. A
+value only counts once it can be attributed to this send: `sendResult` was
+seen to change from a settled value (the pre-send read, or an earlier poll).
+Otherwise a `2` left by a previous busy attempt would requeue a message that
+is being sent, and the retry would deliver it twice. If the attribute is
+missing, no attributable value shows up in time, or polling fails, the
+message is `submitted`, which is never retried. See
 [ne200-protocol.md](ne200-protocol.md#sending-an-sms).
 
 ## Inbound messages
