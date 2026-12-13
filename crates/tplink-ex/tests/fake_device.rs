@@ -44,6 +44,9 @@ enum Failure {
     /// Another client logged in just before this act: the session is gone and
     /// the connection is closed without any reply.
     Replaced,
+    /// Answer a body larger than any legitimate reply, without executing the
+    /// act.
+    Oversized,
 }
 
 #[derive(Clone)]
@@ -69,6 +72,8 @@ struct Device {
     /// Whether `totalNumber` is filled: only after a `PageNumber=0`
     /// selection, on the current session.
     box_loaded: bool,
+    /// `totalNumber` reported instead of the inbox size, once loaded.
+    reported_total: Option<u32>,
     page: u32,
     page_read_since_selection: bool,
     deletes_after_page_read: u32,
@@ -100,6 +105,8 @@ struct Device {
     logins_ok: u32,
     /// One-shot failure injected on the first act matching (op, oid).
     fail_on: Option<(&'static str, &'static str, Failure)>,
+    /// `(operation, oid)` of every act received on a valid session.
+    acts: Vec<(String, String)>,
 }
 
 type Shared = Arc<Mutex<Device>>;
@@ -220,8 +227,9 @@ async fn serve(mut stream: TcpStream, state: Shared) {
         body: String::from_utf8(body).unwrap(),
     };
     let resp = handle(&mut state.lock().unwrap(), &req);
+    // The client may hang up first, for instance on an oversized reply.
     if resp.bare {
-        stream.write_all(resp.body.as_bytes()).await.unwrap();
+        let _ = stream.write_all(resp.body.as_bytes()).await;
         let _ = stream.shutdown().await;
         return;
     }
@@ -235,7 +243,7 @@ async fn serve(mut stream: TcpStream, state: Shared) {
     }
     out.push_str("\r\n");
     out.push_str(&resp.body);
-    stream.write_all(out.as_bytes()).await.unwrap();
+    let _ = stream.write_all(out.as_bytes()).await;
     let _ = stream.shutdown().await;
 }
 
@@ -383,16 +391,20 @@ fn gdpr(dev: &mut Device, req: &Request, cookie_ok: bool) -> Response {
         act["operation"].as_str().unwrap(),
         act["oid"].as_str().unwrap(),
     );
+    dev.acts.push((op.to_owned(), oid.to_owned()));
     if let Some((_, _, failure)) = dev
         .fail_on
         .filter(|(fop, foid, _)| *fop == op && *foid == oid)
     {
         dev.fail_on = None;
-        dev.session = None;
+        if failure != Failure::Oversized {
+            dev.session = None;
+        }
         return match failure {
             Failure::Forbidden => Response::status(403),
             Failure::Garbage => garbage(),
             Failure::Replaced => Response::closed(),
+            Failure::Oversized => Response::ok("A".repeat(5 << 20)),
         };
     }
     let reply = execute(dev, op, oid, &act["data"]);
@@ -454,7 +466,11 @@ fn execute(dev: &mut Device, op: &str, oid: &str, data: &Value) -> String {
             wrap(obj)
         }
         ("go", "DEV2_LTE_SMS_RECVMSGBOX") => {
-            let total = if dev.box_loaded { dev.inbox.len() } else { 0 };
+            let total = match dev.reported_total {
+                _ if !dev.box_loaded => 0,
+                Some(total) => total as usize,
+                None => dev.inbox.len(),
+            };
             wrap(json!({
                 "amountPerPage": "0",
                 "pageNumber": dev.page.to_string(),
@@ -683,6 +699,29 @@ async fn inbox_is_loaded_before_listing_and_marked_read_in_place() {
         .map(|m| m.index)
         .collect();
     assert_eq!(unread, [4, 8]);
+}
+
+#[tokio::test]
+async fn inbox_listing_is_bounded_whatever_the_reported_total() {
+    let mut d = device(SessionMode::Gcm, 3);
+    // The "not available" filler of the firmware.
+    d.reported_total = Some(268_435_455);
+    let (url, dev) = spawn(d).await;
+    let mut c = client(&url, PASSWORD);
+    assert_eq!(c.inbox().await.unwrap().len(), 3);
+    // Box reload and size, then 64 pages of selection and listing.
+    assert_eq!(dev.lock().unwrap().acts.len(), 2 + 2 * 64);
+}
+
+#[tokio::test]
+async fn oversized_reply_is_refused() {
+    let mut d = device(SessionMode::Gcm, 0);
+    d.fail_on = Some(("go", "DEV2_LTE_NET_STATUS", Failure::Oversized));
+    let (url, _) = spawn(d).await;
+    let mut c = client(&url, PASSWORD);
+    let err = c.unread_count().await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Protocol, "{err:?}");
+    assert_eq!(c.unread_count().await.unwrap(), 0);
 }
 
 #[tokio::test]

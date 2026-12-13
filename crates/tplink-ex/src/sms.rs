@@ -417,7 +417,9 @@ impl Session {
     pub(crate) async fn inbox(&mut self) -> Result<Vec<InboxEntry>> {
         let total = self.inbox_total().await?;
         let pages = total.div_ceil(INBOX_PAGE_SIZE).min(MAX_PAGES);
-        let mut all: Vec<InboxEntry> = Vec::with_capacity(total as usize);
+        // `total` comes from the device, which may report a filler such as
+        // 268435455: size the listing by the pages actually read.
+        let mut all: Vec<InboxEntry> = Vec::with_capacity((pages * INBOX_PAGE_SIZE) as usize);
         for page in 1..=pages {
             for entry in self.inbox_page(page).await? {
                 // Guard against firmwares ignoring the page selection.

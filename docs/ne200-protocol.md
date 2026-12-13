@@ -335,6 +335,10 @@ Then, for each page `n` from 1 to `ceil(totalNumber / 8)`:
   no offset.
 - `unread` is `"1"` or `"0"`.
 
+The driver reads at most 64 pages (512 entries), whatever `totalNumber`
+says: it could hold the "not available" filler 268435455 that the firmware
+uses in status objects. It also refuses any reply body larger than 4 MiB.
+
 Once the box has been loaded, page selection also works on a fresh session.
 
 To act on an entry, select its page first, then:
