@@ -474,6 +474,9 @@ Delivery rules:
 - Timeouts: `webhooks.connect_timeout_secs` (5 s) to connect,
   `webhooks.timeout_secs` (10 s) for the whole request. Answer quickly and
   process asynchronously.
+- An app has at most half of `webhooks.concurrency` requests in flight
+  (rounded up, 4 by default), so a slow receiver delays its own events, not
+  those of other apps.
 - Retries follow `webhooks.retry_schedule_secs` (default 10 s, 1 min,
   10 min, then every hour) until `webhooks.max_age_secs` (24 h) after the
   event was created, then the event is abandoned. The first attempt is

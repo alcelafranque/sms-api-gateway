@@ -282,7 +282,8 @@ pub struct WebhookConfig {
     pub retry_schedule_secs: Vec<u64>,
     /// A delivery still failing this long after its creation is abandoned.
     pub max_age_secs: u64,
-    /// Deliveries attempted in parallel.
+    /// Deliveries attempted in parallel; one app gets at most half of them
+    /// (rounded up).
     pub concurrency: usize,
     pub poll_interval_ms: u64,
 }
