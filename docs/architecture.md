@@ -237,9 +237,10 @@ The inbound poller runs every `inbound.poll_interval_secs`:
    there are unread messages, or if `inbound.full_scan_interval_secs` has
    elapsed since the last scan (a safety net for messages already marked as
    read on the device, for instance through the web UI). The first poll
-   after start-up, after a [pause](#pause), or after a deletion the device
-   did not confirm always scans. With `delete_after_ingest = false`, an
-   unchanged unread count does not trigger a new scan.
+   after start-up, after a [pause](#pause), after a deletion the device
+   did not confirm, or after a message that could not be stored always
+   scans. With `delete_after_ingest = false`, an unchanged unread count
+   does not trigger a new scan.
 2. **List.** Read every inbox page. The NE200 reassembles long
    (concatenated) SMS itself, so each entry is a whole message. The poller
    then releases the device: storing needs none.
@@ -252,6 +253,10 @@ The inbound poller runs every `inbound.poll_interval_secs`:
    `message.received` webhook deliveries are inserted in the same
    transaction, which also releases the keys of
    [undated messages](#messages-without-a-readable-time) no longer listed.
+   Each message is inserted in its own savepoint: one that cannot be
+   stored is logged (`cannot store inbound message`) and left on the
+   device, together with the entries identical to it, while the others
+   proceed; the next poll scans the inbox again to retry it.
 4. **Wake** the webhook dispatcher after the transaction commits.
 5. **Delete from the device** (when `inbound.delete_after_ingest` is true,
    the default), from the last listed message backwards, taking the device
@@ -332,7 +337,10 @@ exists.
 
 Senders are normalized to E.164 when they parse as phone numbers
 (national numbers use `validation.default_region`). Alphanumeric senders and
-short codes are kept as reported.
+short codes are kept as reported. PostgreSQL refuses the NUL character
+(U+0000) in text, which binary or padded UCS-2 content can decode to: it is
+replaced with U+FFFD in the sender, the text and the raw device time before
+they are stored or hashed.
 
 ### Routing
 

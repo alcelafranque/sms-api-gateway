@@ -148,8 +148,8 @@ Outbound and inbound messages share one representation, also used as the
 | `direction` | string | `outbound` or `inbound`. |
 | `status` | string | Outbound: `queued`, `sending`, `sent`, `submitted`, `failed`, `unknown`. Inbound: `received`. |
 | `to` | string or null | Recipient, E.164 (outbound only). |
-| `from` | string or null | Sender (inbound only): E.164 when the device reports a phone number, otherwise as reported (alphanumeric sender, short code). |
-| `text` | string or null | Text; `null` once purged by the retention policy. |
+| `from` | string or null | Sender (inbound only): E.164 when the device reports a phone number, otherwise as reported (alphanumeric sender, short code), NUL characters replaced with U+FFFD. |
+| `text` | string or null | Text; `null` once purged by the retention policy. In inbound messages, NUL characters reported by the device are replaced with U+FFFD. |
 | `text_purged_at` | timestamp or null | When the text was purged. |
 | `encoding` | string or null | `gsm7` or `ucs2` (outbound, while the text is kept). |
 | `segments` | integer or null | Number of SMS segments the text is sent in (outbound, while the text is kept). |
