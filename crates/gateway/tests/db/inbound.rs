@@ -1,12 +1,14 @@
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use gateway::api::dev::DevModem;
 use gateway::config::InboundConfig;
 use gateway::modem_ctl::ModemHandle;
 use gateway::phone::NumberPolicy;
 use gateway::workers::inbound::{InboundPoller, PollState};
 use gateway::workers::outbound::OutboundWorker;
-use modem::SmsModem;
+use modem::{InboundSms, InboxRef, MockModem, ModemError, ModemStatus, SendOutcome, SmsModem};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -23,6 +25,16 @@ fn poller(pool: &PgPool, modem: &Arc<ModemHandle>, inbound: InboundConfig) -> In
     }
 }
 
+fn mock_modem() -> (Arc<MockModem>, Arc<ModemHandle>) {
+    let device = Arc::new(MockModem::default());
+    let handle = Arc::new(ModemHandle::new(
+        device.clone(),
+        Default::default(),
+        std::time::Duration::from_secs(5),
+    ));
+    (device, handle)
+}
+
 /// `(sender, text, app_id, routed_by)` of stored inbound messages.
 async fn inbound(pool: &PgPool) -> Vec<(String, String, Option<Uuid>, String)> {
     sqlx::query_as(
@@ -34,7 +46,7 @@ async fn inbound(pool: &PgPool) -> Vec<(String, String, Option<Uuid>, String)> {
     .unwrap()
 }
 
-async fn device_inbox(dev: &DevModem) -> usize {
+async fn device_inbox(dev: &dyn SmsModem) -> usize {
     dev.inbox().await.unwrap().len()
 }
 
@@ -103,7 +115,11 @@ async fn routes_by_keyword_then_reply_then_default(pool: PgPool) {
             ),
         ]
     );
-    assert_eq!(device_inbox(&dev).await, 0, "ingested messages are deleted");
+    assert_eq!(
+        device_inbox(dev.as_ref()).await,
+        0,
+        "ingested messages are deleted"
+    );
     let received_events: Vec<Uuid> = deliveries(&pool)
         .await
         .into_iter()
@@ -125,6 +141,138 @@ async fn routes_by_keyword_then_reply_then_default(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "gateway::db::MIGRATOR")]
+async fn inbox_keeps_identical_entries_and_deduplicates_rereads(pool: PgPool) {
+    let (device, handle) = mock_modem();
+    let keep = poller(
+        &pool,
+        &handle,
+        InboundConfig {
+            delete_after_ingest: false,
+            ..InboundConfig::default()
+        },
+    );
+    let now = chrono::Local::now().naive_local();
+    for _ in 0..2 {
+        device.inject_inbound_at("+33700000000", "same time", Some(now));
+        device.inject_inbound_at("+33700000000", "missing time", None);
+    }
+    for _ in 0..2 {
+        keep.poll_once(&mut PollState::default()).await.unwrap();
+    }
+    let stored = inbound(&pool).await;
+    for text in ["same time", "missing time"] {
+        assert_eq!(stored.iter().filter(|row| row.1 == text).count(), 2);
+    }
+
+    let remove = poller(&pool, &handle, InboundConfig::default());
+    remove.poll_once(&mut PollState::default()).await.unwrap();
+    assert!(device.inbox().await.unwrap().is_empty());
+    device.inject_inbound_at("+33700000000", "missing time", None);
+    keep.poll_once(&mut PollState::default()).await.unwrap();
+    assert_eq!(inbound(&pool).await.len(), 5);
+
+    // The SMS can also be removed through the web UI during a pause. The
+    // unread count drops to zero, but the first poll after the pause scans
+    // the inbox anyway.
+    let mut state = PollState::default();
+    keep.poll_once(&mut state).await.unwrap();
+    handle.pause(None).await;
+    let remaining = device.inbox().await.unwrap().pop().unwrap();
+    device.delete(&remaining.inbox_ref).await.unwrap();
+    assert!(!keep.poll_once(&mut state).await.unwrap());
+    handle.resume();
+    keep.poll_once(&mut state).await.unwrap();
+    device.inject_inbound_at("+33700000000", "missing time", None);
+    keep.poll_once(&mut state).await.unwrap();
+    assert_eq!(inbound(&pool).await.len(), 6);
+}
+
+/// Mock device whose next deletions fail: an `Unknown` failure comes after
+/// the message was deleted (the reply was lost), any other one before.
+#[derive(Default)]
+struct FailingDeletes {
+    device: MockModem,
+    faults: Mutex<VecDeque<ModemError>>,
+}
+
+#[async_trait]
+impl SmsModem for FailingDeletes {
+    async fn send(&self, to: &str, text: &str) -> modem::Result<SendOutcome> {
+        self.device.send(to, text).await
+    }
+
+    async fn unread_count(&self) -> modem::Result<u32> {
+        self.device.unread_count().await
+    }
+
+    async fn inbox(&self) -> modem::Result<Vec<InboundSms>> {
+        self.device.inbox().await
+    }
+
+    async fn delete(&self, inbox_ref: &InboxRef) -> modem::Result<bool> {
+        let fault = self.faults.lock().unwrap().pop_front();
+        match fault {
+            None => self.device.delete(inbox_ref).await,
+            Some(e @ ModemError::Unknown(_)) => {
+                self.device.delete(inbox_ref).await?;
+                Err(e)
+            }
+            Some(e) => Err(e),
+        }
+    }
+
+    async fn status(&self) -> modem::Result<ModemStatus> {
+        self.device.status().await
+    }
+}
+
+#[sqlx::test(migrator = "gateway::db::MIGRATOR")]
+async fn unconfirmed_deletions_do_not_swallow_later_undated_sms(pool: PgPool) {
+    let device = Arc::new(FailingDeletes::default());
+    let handle = Arc::new(ModemHandle::new(
+        device.clone(),
+        Default::default(),
+        std::time::Duration::from_secs(5),
+    ));
+    let poller = poller(&pool, &handle, InboundConfig::default());
+    // One state throughout, as in a running gateway: no restart forces a
+    // full scan.
+    let mut state = PollState::default();
+    let receive = |count| {
+        for _ in 0..count {
+            device
+                .device
+                .inject_inbound_at("+33700000000", "missing time", None);
+        }
+    };
+    let fail_deletes = |faults: [ModemError; 2]| *device.faults.lock().unwrap() = faults.into();
+    let lost_reply = || ModemError::Unknown("reply lost".into());
+
+    // The first deletion runs but its reply is lost, the second does not run.
+    receive(2);
+    fail_deletes([lost_reply(), ModemError::Unavailable("unreachable".into())]);
+    poller.poll_once(&mut state).await.unwrap();
+    assert_eq!(device_inbox(device.as_ref()).await, 1);
+    // The entry left is still known; the occurrence above it is released.
+    poller.poll_once(&mut state).await.unwrap();
+    assert_eq!(inbound(&pool).await.len(), 2);
+    assert_eq!(device_inbox(device.as_ref()).await, 0);
+
+    // Both deletions run and both replies are lost.
+    receive(2);
+    fail_deletes([lost_reply(), lost_reply()]);
+    poller.poll_once(&mut state).await.unwrap();
+    assert_eq!(inbound(&pool).await.len(), 4);
+    assert_eq!(device_inbox(device.as_ref()).await, 0);
+    // No unread message, but the next poll scans the empty inbox and
+    // releases both occurrences.
+    poller.poll_once(&mut state).await.unwrap();
+    receive(1);
+    poller.poll_once(&mut state).await.unwrap();
+    assert_eq!(inbound(&pool).await.len(), 5);
+}
+
+#[sqlx::test(migrator = "gateway::db::MIGRATOR")]
 async fn messages_left_on_the_device_are_stored_once(pool: PgPool) {
     let (dev, handle) = modem();
     let poller = poller(
@@ -143,7 +291,7 @@ async fn messages_left_on_the_device_are_stored_once(pool: PgPool) {
         poller.poll_once(&mut PollState::default()).await.unwrap();
     }
     assert_eq!(inbound(&pool).await.len(), 2);
-    assert_eq!(device_inbox(&dev).await, 2);
+    assert_eq!(device_inbox(dev.as_ref()).await, 2);
 
     // A paused modem is not polled.
     handle.pause(None).await;

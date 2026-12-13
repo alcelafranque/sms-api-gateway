@@ -58,7 +58,7 @@ impl DevModem {
     /// Simulates the reception of a message.
     pub fn inject_inbound(&self, from: impl Into<String>, text: impl Into<String>) {
         let received_at = Utc::now().with_timezone(&self.timezone).naive_local();
-        self.inner.inject_inbound_at(from, text, received_at);
+        self.inner.inject_inbound_at(from, text, Some(received_at));
     }
 
     /// Messages that left the (mock) device.
@@ -119,7 +119,7 @@ impl SmsModem for DevModem {
         self.inner.inbox().await
     }
 
-    async fn delete(&self, inbox_ref: &InboxRef) -> modem::Result<()> {
+    async fn delete(&self, inbox_ref: &InboxRef) -> modem::Result<bool> {
         self.check_offline()?;
         self.inner.delete(inbox_ref).await
     }

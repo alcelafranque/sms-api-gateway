@@ -37,7 +37,10 @@ pub struct InboundSms {
     pub from: String,
     pub text: String,
     /// Reception time as reported by the device, in the device's local time.
-    pub received_at: NaiveDateTime,
+    pub received_at: Option<NaiveDateTime>,
+    /// Original timestamp if the device reported a value we could not parse.
+    #[serde(default)]
+    pub unparsed_received_at: String,
     pub unread: bool,
 }
 
@@ -102,11 +105,14 @@ pub trait SmsModem: Send + Sync {
     /// Cheap check of the number of unread inbound messages.
     async fn unread_count(&self) -> Result<u32>;
 
-    /// Reads every message currently stored in the inbox.
+    /// Reads every message currently stored in the inbox. A listing that
+    /// may be incomplete is an error: the gateway takes an undated message
+    /// missing from it as gone from the device.
     async fn inbox(&self) -> Result<Vec<InboundSms>>;
 
-    /// Removes a message from the device inbox.
-    async fn delete(&self, inbox_ref: &InboxRef) -> Result<()>;
+    /// Removes a message from the device inbox. Returns whether the device
+    /// confirmed a deletion. A missing entry is a successful no-op.
+    async fn delete(&self, inbox_ref: &InboxRef) -> Result<bool>;
 
     /// Radio / inbox status.
     async fn status(&self) -> Result<ModemStatus>;
