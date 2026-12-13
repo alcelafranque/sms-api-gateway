@@ -111,6 +111,14 @@ pub struct ClientConfig {
     pub send_result_timeout: Duration,
     /// Interval between two send-result polls.
     pub send_result_interval: Duration,
+    /// Wanted state of the device setting that keeps a copy of every sent
+    /// SMS in its sent box (`DEV2_LTE_SMS_CFG.saveSentMsg`), or `None` to
+    /// leave it untouched. When set, the client checks the setting once per
+    /// session, after the first successful status read
+    /// ([`Client::unread_count`] or [`Client::lte_status`]), and changes it
+    /// when it differs. Best effort: problems are logged, never returned,
+    /// and sends never trigger the check.
+    pub save_sent_messages: Option<bool>,
 }
 
 impl ClientConfig {
@@ -129,6 +137,7 @@ impl ClientConfig {
             accept_invalid_certs: false,
             send_result_timeout: Duration::from_secs(20),
             send_result_interval: Duration::from_millis(500),
+            save_sent_messages: None,
         }
     }
 }
@@ -145,6 +154,7 @@ impl fmt::Debug for ClientConfig {
             .field("accept_invalid_certs", &self.accept_invalid_certs)
             .field("send_result_timeout", &self.send_result_timeout)
             .field("send_result_interval", &self.send_result_interval)
+            .field("save_sent_messages", &self.save_sent_messages)
             .finish()
     }
 }
@@ -161,6 +171,9 @@ pub struct Client {
     hash: String,
     detected: Option<Variant>,
     pub(crate) session: Option<Session>,
+    /// Whether a failure to apply the session settings was logged as a
+    /// warning already (later ones are logged at debug level).
+    pub(crate) settings_warned: bool,
 }
 
 impl fmt::Debug for Client {
@@ -233,6 +246,7 @@ impl Client {
             hash,
             detected,
             session: None,
+            settings_warned: false,
         })
     }
 
@@ -453,6 +467,7 @@ impl Client {
             token: String::new(),
             poisoned: false,
             result_source: ResultSourceCache::default(),
+            settings_applied: false,
         };
 
         // 2. Login act, which also hands the session key to the device.
@@ -554,6 +569,9 @@ pub(crate) struct Session {
     /// Set when the device stopped recognizing the session.
     pub(crate) poisoned: bool,
     pub(crate) result_source: ResultSourceCache,
+    /// Set once [`ClientConfig::save_sent_messages`] has been dealt with on
+    /// this session.
+    pub(crate) settings_applied: bool,
 }
 
 impl Session {

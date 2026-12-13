@@ -48,7 +48,7 @@ fn radio_value(obj: &Map<String, Value>, key: &str) -> Option<i32> {
 impl Session {
     /// Reads an object whose absence must not fail the caller; only session
     /// rejections and transport failures are propagated.
-    async fn optional(&mut self, act: Act) -> Result<Option<Value>> {
+    pub(crate) async fn optional(&mut self, act: Act) -> Result<Option<Value>> {
         match self.act(&act).await {
             Ok(v) => Ok(v),
             Err(e) if matches!(e.kind(), ErrorKind::NotExecuted | ErrorKind::OutcomeUnknown) => {
@@ -181,12 +181,22 @@ impl Session {
 impl Client {
     /// Number of unread messages (`DEV2_LTE_NET_STATUS.smsUnreadCount`), the
     /// cheapest call to poll for incoming SMS.
+    ///
+    /// The first successful call of a session also applies
+    /// [`ClientConfig::save_sent_messages`](crate::ClientConfig).
     pub async fn unread_count(&mut self) -> Result<u32> {
-        run_session!(self, s => s.unread_count().await)
+        let count = run_session!(self, s => s.unread_count().await)?;
+        self.apply_session_settings().await;
+        Ok(count)
     }
 
     /// Radio status, operator and unread count.
+    ///
+    /// The first successful call of a session also applies
+    /// [`ClientConfig::save_sent_messages`](crate::ClientConfig).
     pub async fn lte_status(&mut self) -> Result<LteStatus> {
-        run_session!(self, s => s.lte_status().await)
+        let status = run_session!(self, s => s.lte_status().await)?;
+        self.apply_session_settings().await;
+        Ok(status)
     }
 }

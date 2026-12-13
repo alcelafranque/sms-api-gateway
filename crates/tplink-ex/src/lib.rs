@@ -45,6 +45,7 @@ mod act;
 mod client;
 pub mod crypto;
 mod error;
+mod settings;
 mod sms;
 mod status;
 

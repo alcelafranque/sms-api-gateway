@@ -27,6 +27,8 @@ Commands:
   send <number> <text>      send an SMS and poll its send result
   read <index>              mark a message as read
   delete <index>            delete a message (looked up by index)
+  save-sent [on|off]        show (or first change) whether the device keeps
+                            a copy of sent SMS (saveSentMsg, unverified)
   raw <op> <oid> [--stack S] [--pstack S] [name | key=value]...
                             send any act (op: go gl gs so add del do op cgi)
                             and print the returned data
@@ -199,6 +201,9 @@ async fn run(client: &mut Client, opts: &Options) -> Result<(), Error> {
         ["send", to, text @ ..] if !text.is_empty() => send(client, to, &text.join(" ")).await,
         ["read", index] => mark_read(client, parse_index(index)?).await,
         ["delete", index] => delete(client, parse_index(index)?).await,
+        ["save-sent"] => save_sent(client, None).await,
+        ["save-sent", "on"] => save_sent(client, Some(true)).await,
+        ["save-sent", "off"] => save_sent(client, Some(false)).await,
         ["raw", op, oid, rest @ ..] => raw(client, op, oid, rest).await,
         _ => Err(Error::InvalidInput(format!(
             "bad command {:?} (run without arguments for help)",
@@ -357,6 +362,20 @@ async fn delete(client: &mut Client, index: u32) -> Result<(), Error> {
         }
         None => println!("message [{index}] changed or moved since the listing, nothing deleted"),
     }
+    Ok(())
+}
+
+async fn save_sent(client: &mut Client, set: Option<bool>) -> Result<(), Error> {
+    if let Some(save) = set {
+        client.set_save_sent_messages(save).await?;
+        println!("saveSentMsg set to {}", if save { "1" } else { "0" });
+    }
+    let state = match client.save_sent_messages().await? {
+        Some(true) => "on",
+        Some(false) => "off",
+        None => "not reported by the device",
+    };
+    println!("save sent SMS  {state}");
     Ok(())
 }
 

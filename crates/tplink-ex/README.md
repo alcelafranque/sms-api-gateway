@@ -13,7 +13,8 @@ It provides:
   device drops the session;
 - a generic `act` API (`go`/`gl`/`so`/`do`/...) plus typed helpers:
   sending SMS with send-result polling, inbox listing, mark-as-read,
-  delete, LTE status, and logout;
+  delete, LTE status, the "save sent messages" setting (optionally kept
+  off on every session), and logout;
 - errors that say whether a request may have been executed
   (`Error::kind()`), so that callers never re-send an SMS blindly.
 
@@ -46,7 +47,8 @@ TPLINK_URL=http://192.168.254.1 TPLINK_USER=user TPLINK_PASSWORD=... \
 ```
 
 Commands: `login`, `status`, `inbox`, `send <number> <text>`,
-`read <index>`, `delete <index>`, and `raw <op> <oid> [attrs]`.
+`read <index>`, `delete <index>`, `save-sent [on|off]`, and
+`raw <op> <oid> [attrs]`.
 Use `--variant` to force a cipher variant, and `-v`/`-vv` for protocol logs
 (`-vv` includes decrypted replies, with message texts and numbers).
 
@@ -62,7 +64,8 @@ listing, mark-as-read, delete and radio status.
 Not verified on real hardware: the GCM and GCM-OAEP variants (covered by
 a fake device and known-answer tests), the `DEV2_LTE_NET_STATUS`
 send-result fallback aimed at MR-style firmwares (the NE200 does not have
-it), and the SNR unit. Other models may work but are untested.
+it), the "save sent messages" setting (`DEV2_LTE_SMS_CFG.saveSentMsg`), and
+the SNR unit. Other models may work but are untested.
 
 This is an unofficial protocol: a firmware update may break it. What is
 known about it is written up in
