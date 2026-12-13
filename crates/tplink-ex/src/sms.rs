@@ -70,7 +70,8 @@ pub enum SendStatus {
     /// be submitted again later.
     Busy,
     /// The device accepted the message but gave no usable result (no result
-    /// attribute, no change within the polling window, or polling failed).
+    /// attribute, no result attributable to this send within the polling
+    /// window, or polling failed).
     Submitted,
 }
 
@@ -105,11 +106,14 @@ impl SendReport {
 /// - `DEV2_LTE_SMS_SENDNEWMSG.sendResult` (EX firmwares, verified on
 ///   NE200-Outdoor v1): the web UI reads it right after the `so` and polls
 ///   every 500 ms while it is 3 (sending); 1 = sent, 2 = modem busy,
-///   0 = failed. The UI trusts the first value read, and so do we.
+///   0 = failed.
 /// - `DEV2_LTE_NET_STATUS.smsSendResult` (fallback for MR-style firmwares,
-///   unverified): 1 = sent, 2 = failed, 3 = sending. The value is not reset
-///   by a new send, so it is only trusted when it can be attributed to our
-///   send. The NE200 refuses this attribute (errorcode 9003).
+///   unverified): 1 = sent, 2 = failed, 3 = sending. The NE200 refuses this
+///   attribute (errorcode 9003).
+///
+/// Both keep the last result at rest and are not reset by a new send, so a
+/// value is only trusted once it can be attributed to our send (see
+/// `Session::poll_send_result`). The web UI trusts the first value it reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResultSource {
     SendObject,
@@ -272,6 +276,17 @@ impl Session {
         }
     }
 
+    /// Polls the send result after the `so` act.
+    ///
+    /// The result attribute keeps the last result at rest, so the first reads
+    /// may still show the outcome of an earlier send (a busy modem, say),
+    /// until the firmware picks up the new message. A value therefore only
+    /// counts once the attribute has been seen to leave a settled value (the
+    /// pre-send read, then each poll), which only a new send makes it do.
+    /// Leaving 3 (sending) proves nothing: an earlier send may be finishing.
+    /// Without an attributable result before the deadline, the report says
+    /// [`SendStatus::Submitted`], never [`SendStatus::Busy`]: retrying a
+    /// message that may have been sent could deliver it twice.
     async fn poll_send_result(
         &mut self,
         baseline: Option<(ResultSource, String)>,
@@ -288,8 +303,8 @@ impl Session {
             return report;
         }
         let deadline = tokio::time::Instant::now() + timeout;
-        let mut seen_sending = false;
-        let mut seen_change = false;
+        let mut previous = baseline;
+        let mut attributable = false;
         let mut first = true;
         loop {
             let now = tokio::time::Instant::now();
@@ -313,48 +328,31 @@ impl Session {
                 }
             };
             report.observed.push(value.clone());
-            if baseline.as_deref().is_some_and(|b| b != value) {
-                seen_change = true;
+            if previous
+                .as_deref()
+                .is_some_and(|p| p != value && p != RESULT_SENDING)
+            {
+                attributable = true;
             }
-            match source {
-                ResultSource::SendObject => match value.as_str() {
-                    RESULT_SENDING => {}
-                    RESULT_SENT => {
-                        report.status = SendStatus::Sent;
-                        return report;
-                    }
-                    RESULT_FAILED_OR_BUSY => {
-                        report.status = SendStatus::Busy;
-                        return report;
-                    }
-                    RESULT_FAILED_EX => {
-                        report.status = SendStatus::Failed;
-                        report.cause = cause.filter(|c| !c.is_empty());
-                        return report;
-                    }
-                    // Unknown value: keep polling until the deadline.
-                    _ => {}
-                },
-                ResultSource::NetStatus => {
-                    // A terminal value only counts if it can be attributed to
-                    // this send: the value moved since the pre-send read, or a
-                    // "sending" state was observed first.
-                    let attributable = seen_change || seen_sending;
-                    match value.as_str() {
-                        RESULT_SENDING => seen_sending = true,
-                        RESULT_SENT if attributable => {
-                            report.status = SendStatus::Sent;
-                            return report;
-                        }
-                        RESULT_FAILED_OR_BUSY if attributable => {
-                            report.status = SendStatus::Failed;
-                            report.cause = cause.filter(|c| !c.is_empty());
-                            return report;
-                        }
-                        _ => {}
-                    }
+            previous = Some(value.clone());
+            if !attributable {
+                // Possibly the result of an earlier send: keep polling.
+                continue;
+            }
+            let status = match (source, value.as_str()) {
+                (_, RESULT_SENT) => SendStatus::Sent,
+                (ResultSource::SendObject, RESULT_FAILED_OR_BUSY) => SendStatus::Busy,
+                (ResultSource::SendObject, RESULT_FAILED_EX)
+                | (ResultSource::NetStatus, RESULT_FAILED_OR_BUSY) => {
+                    report.cause = cause.filter(|c| !c.is_empty());
+                    SendStatus::Failed
                 }
-            }
+                // Sending, or a value of unknown meaning: keep polling until
+                // the deadline.
+                _ => continue,
+            };
+            report.status = status;
+            return report;
         }
     }
 
@@ -504,7 +502,9 @@ impl Client {
     ///
     /// The submission is re-sent only when the device rejected the session
     /// before executing it. Once submitted, polling problems never turn into
-    /// errors: the report says [`SendStatus::Submitted`].
+    /// errors: the report says [`SendStatus::Submitted`]. So does a result
+    /// that cannot be told apart from the one left by an earlier send (the
+    /// device keeps the last result until it picks up the new message).
     ///
     /// Line breaks are escaped like the web UI does (`\n` as 0x12, `\r` as
     /// 0x11). The text length is not checked: the NE200 web UI allows up to
