@@ -327,9 +327,9 @@ Then, for each page `n` from 1 to `ceil(totalNumber / 8)`:
 ```
 
 - Pages hold 8 entries and start at 1. Entries are listed newest first.
-- Indexes are sparse. Do not treat them as stable identifiers: the driver
-  identifies an entry by sender, text and reception time, and re-reads the
-  inbox right before deleting one.
+- Indexes are sparse and reused after a deletion. Do not treat them as
+  identifiers on their own: the driver identifies an entry by its index
+  together with its sender, text and reception time.
 - Each entry carries its own `stack`, used to address it.
 - `receivedTime` is `YYYY-MM-DD HH:MM:SS` in the device's local time, with
   no offset.
@@ -349,6 +349,24 @@ To act on an entry, select its page first, then:
 | Delete | `do DEV2_LTE_SMS_RECVMSGENTRY` with `stack: "<entry stack>"` |
 
 Both work on the NE200-Outdoor v1.
+
+The driver deletes an entry in four requests, with nothing in between:
+reload the box (`PageNumber: "0"`), select the entry's page, list the
+page, and send the `do` with the stack of the listed entry that still has
+the expected index, sender, text and reception time. The reload is what the
+web UI does when opening the inbox: the page view may be a snapshot of the
+box taken at its last reload, in which a newer SMS could sit at the stack
+of the confirmed entry. A stack may also change when the page is selected
+again, hence no selection between the listing and the `do`. Nothing is
+deleted when no entry of the page matches. The entry can still change
+between the listing and the `do`, for instance when a new SMS arrives.
+
+Since entries are listed newest first, deleting one moves the entries
+listed after it one place toward the first page, and a new SMS moves every
+entry one place toward the last page. To delete the entries of one listing
+without listing the inbox again, the gateway deletes them from the last one
+backwards: the remaining ones stay on the page where they were listed,
+unless SMS arrive meanwhile.
 
 ## Status objects
 
@@ -370,7 +388,8 @@ SNR unit is not confirmed (the values look like tenths of dB).
 Seen in the web UI but not used by the driver:
 
 - `DEV2_LTE_SMS_*` boxes besides the inbox: `SENDMSGBOX` / `SENDMSGENTRY`
-  (outbox), `DRAFTMSGBOX`, `UNREADMSGBOX`.
+  (sent messages, presumably paged like the inbox; not verified),
+  `DRAFTMSGBOX`, `UNREADMSGBOX`.
 - `DEV2_LTE_SMS_CFG`: SMS settings, including `messageCenter` (SMSC number)
   and `saveSentMsg`.
 - An `INCLUDE_SMS_RECEIPT` feature flag, which suggests delivery-report
@@ -382,6 +401,11 @@ Seen in the web UI but not used by the driver:
 - Whether `sendResult` can still show the previous result right after the
   `so`, and whether a busy modem goes through `3` before reporting `2`.
 - Capacity of the inbox (new SMS are lost once it is full).
+- Whether a page listing reflects deletions and new SMS without a page 0
+  reload, which would save one request per deletion, and whether the
+  stacks of a page stay valid after a deletion on it. The driver reloads
+  the box and reads the page again before each deletion, and never reuses
+  a stack.
 - Delivery reports (`INCLUDE_SMS_RECEIPT`).
 - The SNR unit.
 - Messages longer than 5 parts, which the web UI does not allow.

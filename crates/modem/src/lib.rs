@@ -105,13 +105,21 @@ pub trait SmsModem: Send + Sync {
     /// Cheap check of the number of unread inbound messages.
     async fn unread_count(&self) -> Result<u32>;
 
-    /// Reads every message currently stored in the inbox. A listing that
-    /// may be incomplete is an error: the gateway takes an undated message
-    /// missing from it as gone from the device.
+    /// Reads every message currently stored in the inbox, in the device
+    /// order. A listing that may be incomplete is an error: the gateway
+    /// takes an undated message missing from it as gone from the device.
     async fn inbox(&self) -> Result<Vec<InboundSms>>;
 
-    /// Removes a message from the device inbox. Returns whether the device
-    /// confirmed a deletion. A missing entry is a successful no-op.
+    /// Removes a message listed by [`SmsModem::inbox`] from the device
+    /// inbox, without listing the whole inbox again. Returns `true` when the
+    /// device confirmed the deletion, `false` when the message was not found
+    /// where expected (already gone, or moved since the listing): nothing
+    /// was deleted then, and this is not an error. An error means the
+    /// outcome is unknown.
+    ///
+    /// The gateway deletes the messages of a listing one call at a time,
+    /// from the last listed one backwards, and lets other device calls run
+    /// between two of them.
     async fn delete(&self, inbox_ref: &InboxRef) -> Result<bool>;
 
     /// Radio / inbox status.

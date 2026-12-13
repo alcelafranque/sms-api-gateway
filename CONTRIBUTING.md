@@ -56,7 +56,7 @@ Where tests live:
 |---|---|
 | `crates/tplink-ex/src/**` | Unit tests: crypto known-answer vectors (from the Python reference implementation), act encoding, reply parsing. |
 | `crates/tplink-ex/tests/fake_device.rs` | End-to-end driver tests against a fake device modelled on the NE200-Outdoor v1 firmware. |
-| `crates/modem/src/tplink.rs` | Error mapping, inbox locators, delete resolution. |
+| `crates/modem/src/tplink.rs` | Error mapping, inbox locators, deletion matching. |
 | `crates/gateway/src/**` | Unit tests: config loading, phone numbers, segment counting, retry decisions, routing helpers. |
 | `crates/gateway/tests/db/` | API, outbound worker, inbound poller and webhooks against PostgreSQL and the mock modem. |
 
@@ -134,11 +134,14 @@ pub trait SmsModem: Send + Sync {
    `unparsed_received_at`: the gateway uses it for deduplication. Return
    an error rather than a partial listing: the gateway takes such a
    message missing from a listing as gone from the device.
-   `InboxRef::locator` is yours: it must let `delete` find the right
-   message even if the inbox changed since the listing. `delete` returns
-   `true` only when it removed the message, and `false` when the message
-   was already gone, which is not an error. Return an error when the
-   outcome is unknown.
+   `InboxRef::locator` is yours: it must let `delete` check that it removes
+   the listed message and nothing else, in a few device requests: the
+   gateway deletes the stored messages one call at a time, from the last
+   listed one backwards, and lets other device calls run in between.
+   `delete` returns `true` only when it removed the message, and `false`
+   when the message was not found where expected (already gone, or moved
+   since the listing), which is not an error: the next poll lists the
+   inbox again. Return an error when the outcome is unknown.
 5. `release` frees any device session (used by pause and shutdown); the
    next call must reopen it transparently.
 6. Implementations must be safe to share between tasks. The gateway

@@ -187,7 +187,8 @@ impl ModemHandle {
         active
     }
 
-    /// Exclusive access to the device, refused while paused.
+    /// Exclusive access to the device, refused while paused. Callers get it
+    /// in the order they asked for it, behind a pending pause.
     pub async fn session(&self) -> Result<ModemSession<'_>, Paused> {
         if self.is_paused() {
             return Err(Paused);

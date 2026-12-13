@@ -96,10 +96,11 @@ device session and keep logging each other out.
 `ModemHandle` (`modem_ctl.rs`) is the only path to the device:
 
 - **Serialization.** A device call requires a `ModemSession`, which holds an
-  async mutex for its lifetime. The outbound worker holds it for one send,
-  the inbound poller for one whole poll cycle (unread count, inbox listing,
-  deletions), the status refresher for one status read. A send can thus wait
-  behind a poll, and the other way round.
+  async mutex for its lifetime; waiting tasks get it in the order they
+  asked. The outbound worker holds it for one send, the inbound poller for
+  the unread count and the inbox listing, then again for each deletion, the
+  status refresher for one status read. A send thus waits for one of these
+  at most, never for a whole poll cycle.
 - **Pause.** A session cannot be obtained while the modem is paused.
 - **Safety timeout.** Every call is wrapped in `modem.op_timeout_secs`. A
   send that exceeds it ends as `unknown`; a read that exceeds it is a plain
@@ -240,7 +241,8 @@ The inbound poller runs every `inbound.poll_interval_secs`:
    did not confirm always scans. With `delete_after_ingest = false`, an
    unchanged unread count does not trigger a new scan.
 2. **List.** Read every inbox page. The NE200 reassembles long
-   (concatenated) SMS itself, so each entry is a whole message.
+   (concatenated) SMS itself, so each entry is a whole message. The poller
+   then releases the device: storing needs none.
 3. **Dedup and store.** In one transaction, insert each message with
    `ON CONFLICT DO NOTHING` on the dedup key: the sender as normalized by
    the gateway, the reception time reported by the device, the SHA-256 of
@@ -252,19 +254,38 @@ The inbound poller runs every `inbound.poll_interval_secs`:
    [undated messages](#messages-without-a-readable-time) no longer listed.
 4. **Wake** the webhook dispatcher after the transaction commits.
 5. **Delete from the device** (when `inbound.delete_after_ingest` is true,
-   the default), highest index first. The TP-Link driver locates the
-   message again, selects its page and rereads the page to confirm its
-   index, sender, text and raw reception time. It uses the stack from
-   that final read. Confirmation and deletion are separate device
-   requests, so an inbox change in between can still make the deletion
-   hit another entry. A deletion is confirmed when the backend reports
-   that it removed the message; any other outcome (message already gone,
-   error, timeout, even one reported as unavailable) makes the next poll
-   scan the inbox. A device connection failure stops the loop until the
-   next scan.
+   the default), from the last listed message backwards, taking the device
+   again for each one: sends, a pause or a status read waiting for the
+   device run between two deletions, and a pause stops them. The TP-Link
+   driver reloads the box, selects the page where the listing saw the
+   message and rereads it to confirm the message's index, sender, text and
+   raw reception time, then deletes it with the stack from that read. On this device a
+   deletion only moves the entries listed after it, so going backwards
+   keeps every remaining message on its page; a message no longer found
+   there (already gone, or moved by a newly arrived SMS) is left for the
+   next scan. Confirmation and deletion are separate device requests, so
+   an inbox change in between can still make the deletion hit another
+   entry. A deletion is confirmed when the backend reports that it removed
+   the message; any other outcome (message not found, error, timeout,
+   even one reported as unavailable, or a pause) makes the next poll scan
+   the inbox. A device connection failure stops the loop until the next
+   scan.
 
 A message left on the device after a crash is matched by its dedup key
 when the next scan reads it again.
+
+With the TP-Link backend, a poll costs these device requests, for `n`
+messages in the inbox (see [ne200-protocol.md](ne200-protocol.md#reading-the-inbox)):
+
+| Step | Requests |
+|---|---|
+| Check | 1 |
+| List | 2 + 2 × ⌈n / 8⌉: reload the box and read its size, then select and read each page of 8 |
+| Delete | 4 per stored message: reload the box, select its page, read it, delete |
+
+A scan that stores and deletes 50 messages thus takes 3 + 14 + 200 = 217
+requests, plus 3 for a login when the session has to be renewed. Only the
+check and the listing (17 requests here) are made in one go.
 
 The device reports a naive local time (`YYYY-MM-DD HH:MM:SS`). The gateway
 keeps it as `device_received_at` (part of the dedup key) and converts it to

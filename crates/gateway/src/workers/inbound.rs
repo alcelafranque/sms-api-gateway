@@ -1,9 +1,14 @@
 //! Inbound poller: reads the device inbox, stores new messages, deletes them
 //! from the device and queues `message.received` webhooks.
 //!
-//! Insert messages and webhook deliveries in one transaction, wake the
-//! dispatcher, then delete from the device. A later scan deduplicates entries
-//! still on the device by sender, reception time, text hash and occurrence.
+//! List the inbox, insert messages and webhook deliveries in one
+//! transaction, wake the dispatcher, then delete from the device. A later
+//! scan deduplicates entries still on the device by sender, reception time,
+//! text hash and occurrence.
+//!
+//! The device is held for the unread count and the listing, then released:
+//! storage needs no device, and each deletion takes the device again, so
+//! that sends, a pause or a status read can run between two deletions.
 //!
 //! A message without a readable device time keeps its dedup key only while
 //! it is on the device: the key is released after a confirmed deletion, or
@@ -44,6 +49,14 @@ pub struct InboundPoller {
 /// text hash.
 type Fingerprint<'a> = (String, Option<NaiveDateTime>, &'a str, Vec<u8>);
 
+/// Result of an inbox scan.
+struct Scan {
+    inbox: Vec<InboundSms>,
+    listed_at: Instant,
+    /// Unread count read just before the listing.
+    unread: u32,
+}
+
 #[derive(Default)]
 pub struct PollState {
     /// `None` forces a full scan at the next poll.
@@ -80,12 +93,21 @@ impl InboundPoller {
             state.last_full_scan = None;
             return Ok(false);
         };
-        self.poll(&session, state).await?;
+        let scan = self.scan(&session, state).await?;
+        drop(session);
+        if let Some(scan) = scan {
+            self.ingest(state, scan).await?;
+        }
         self.modem.set_last_poll(Utc::now());
         Ok(true)
     }
 
-    async fn poll(&self, session: &ModemSession<'_>, state: &mut PollState) -> anyhow::Result<()> {
+    /// Checks the unread count and lists the inbox when a scan is due.
+    async fn scan(
+        &self,
+        session: &ModemSession<'_>,
+        state: &PollState,
+    ) -> anyhow::Result<Option<Scan>> {
         let unread = session.unread_count().await?;
         let full_due = state.last_full_scan.is_none_or(|t| {
             t.elapsed() >= Duration::from_secs(self.config.full_scan_interval_secs)
@@ -93,18 +115,23 @@ impl InboundPoller {
         let news = unread > 0
             && (self.config.delete_after_ingest || state.unread_at_last_scan != Some(unread));
         if !news && !full_due {
-            return Ok(());
+            return Ok(None);
         }
+        Ok(Some(Scan {
+            inbox: session.inbox().await?,
+            listed_at: Instant::now(),
+            unread,
+        }))
+    }
 
-        let mut inbox = session.inbox().await?;
-        let listed_at = Instant::now();
-        let queued_webhooks = self.store(&inbox).await?;
-        state.unread_at_last_scan = Some(unread);
+    async fn ingest(&self, state: &mut PollState, scan: Scan) -> anyhow::Result<()> {
+        let queued_webhooks = self.store(&scan.inbox).await?;
+        state.unread_at_last_scan = Some(scan.unread);
         if queued_webhooks {
             self.webhook_wake.notify_one();
         }
-        if !self.config.delete_after_ingest || inbox.is_empty() {
-            state.last_full_scan = Some(listed_at);
+        if !self.config.delete_after_ingest || scan.inbox.is_empty() {
+            state.last_full_scan = Some(scan.listed_at);
             return Ok(());
         }
 
@@ -112,25 +139,30 @@ impl InboundPoller {
         // dedup key, the next poll must scan the inbox again: this also
         // covers an early return on a database error.
         state.last_full_scan = None;
-        if self.delete_ingested(session, &mut inbox).await? {
-            state.last_full_scan = Some(listed_at);
+        if self.delete_ingested(&scan.inbox).await? {
+            state.last_full_scan = Some(scan.listed_at);
         }
         Ok(())
     }
 
     /// Deletes stored messages from the device; returns whether the device
     /// confirmed every deletion.
-    async fn delete_ingested(
-        &self,
-        session: &ModemSession<'_>,
-        inbox: &mut [InboundSms],
-    ) -> anyhow::Result<bool> {
-        // Highest index first, in case the device renumbers the remaining
-        // entries after a deletion.
-        inbox.sort_by_key(|sms| std::cmp::Reverse(sms.inbox_ref.index));
+    ///
+    /// Each deletion takes the device for itself. Waiting for it queues
+    /// behind the device users already waiting (the lock is fair), so a send
+    /// waits for one deletion at most, and a pause stops the deletions.
+    async fn delete_ingested(&self, inbox: &[InboundSms]) -> anyhow::Result<bool> {
         let mut confirmed = true;
-        for sms in inbox.iter() {
-            match session.delete(&sms.inbox_ref).await {
+        // From the last listed entry backwards: on the TP-Link, a deletion
+        // moves the entries listed after it, never the ones before.
+        for sms in inbox.iter().rev() {
+            let Ok(session) = self.modem.session().await else {
+                tracing::info!("modem paused, remaining deletions left for the next scan");
+                return Ok(false);
+            };
+            let deleted = session.delete(&sms.inbox_ref).await;
+            drop(session);
+            match deleted {
                 Ok(true) => {
                     if sms.received_at.is_none() {
                         self.record_undated_deletion(sms).await?;
@@ -139,7 +171,7 @@ impl InboundPoller {
                 Ok(false) => {
                     tracing::debug!(
                         index = sms.inbox_ref.index,
-                        "SMS already gone from the device"
+                        "SMS not found where listed, left for the next scan"
                     );
                     confirmed = false;
                 }

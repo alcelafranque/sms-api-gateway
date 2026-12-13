@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use chrono::{DateTime, NaiveDateTime};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tracing::{debug, warn};
 
 use crate::act::{Act, as_list, int_attr, str_attr};
@@ -16,14 +16,12 @@ pub const INBOX_PAGE_SIZE: u32 = 8;
 const MAX_PAGES: u32 = 64;
 
 const SEND_OID: &str = "DEV2_LTE_SMS_SENDNEWMSG";
-const BOX_OID: &str = "DEV2_LTE_SMS_RECVMSGBOX";
-const ENTRY_OID: &str = "DEV2_LTE_SMS_RECVMSGENTRY";
 pub(crate) const NET_STATUS_OID: &str = "DEV2_LTE_NET_STATUS";
 pub(crate) const LTE_STACK: &str = "1,0,0,0,0,0";
 
-/// Where an inbox entry lives: the page to select, then the object stack.
+/// Where a box entry lives: the page to select, then the object stack.
 ///
-/// Only valid until the inbox changes.
+/// Only valid until the box changes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct EntryLocation {
     pub page: u32,
@@ -43,6 +41,68 @@ pub struct InboxEntry {
     pub received_at: Option<NaiveDateTime>,
     pub unread: bool,
     pub location: EntryLocation,
+}
+
+impl InboxEntry {
+    /// Whether `other` is the same message at the same index: same sender,
+    /// text and raw reception time. The location is not compared.
+    pub fn same_entry(&self, other: &InboxEntry) -> bool {
+        self.index == other.index
+            && self.from == other.from
+            && self.content == other.content
+            && self.received_time == other.received_time
+    }
+}
+
+/// Entry of a paged message box (`DEV2_LTE_SMS_*MSGBOX`).
+///
+/// A box lists its entries newest first, [`INBOX_PAGE_SIZE`] per page.
+/// `so <box>` with `PageNumber` selects a page (0 reloads the box and its
+/// `totalNumber`), `gl <entry>` lists the entries of the selected page, each
+/// with its own stack, and `do <entry>` on such a stack deletes the entry.
+///
+/// Only the inbox is implemented. The sent-messages box
+/// (`DEV2_LTE_SMS_SENDMSGBOX` / `DEV2_LTE_SMS_SENDMSGENTRY`) is presumably
+/// paged the same way, which is not verified on hardware; supporting it
+/// would take an entry type implementing this trait with its own fields.
+pub(crate) trait BoxEntry: Sized {
+    const BOX_OID: &'static str;
+    const ENTRY_OID: &'static str;
+    /// Attributes requested for each entry (the stack always comes along).
+    const FIELDS: &'static [&'static str];
+
+    /// Builds an entry from a listed object, whose index and stack are
+    /// already parsed.
+    fn from_listing(obj: &Map<String, Value>, index: u32, location: EntryLocation) -> Self;
+    fn index(&self) -> u32;
+    fn location(&self) -> &EntryLocation;
+}
+
+impl BoxEntry for InboxEntry {
+    const BOX_OID: &'static str = "DEV2_LTE_SMS_RECVMSGBOX";
+    const ENTRY_OID: &'static str = "DEV2_LTE_SMS_RECVMSGENTRY";
+    const FIELDS: &'static [&'static str] = &["index", "from", "content", "receivedTime", "unread"];
+
+    fn from_listing(obj: &Map<String, Value>, index: u32, location: EntryLocation) -> Self {
+        let received_time = str_attr(obj, "receivedTime").unwrap_or_default().to_owned();
+        InboxEntry {
+            index,
+            from: str_attr(obj, "from").unwrap_or_default().to_owned(),
+            content: decode_sms_text(str_attr(obj, "content").unwrap_or_default()),
+            received_at: parse_device_time(&received_time),
+            received_time,
+            unread: str_attr(obj, "unread") == Some("1"),
+            location,
+        }
+    }
+
+    fn index(&self) -> u32 {
+        self.index
+    }
+
+    fn location(&self) -> &EntryLocation {
+        &self.location
+    }
 }
 
 impl std::fmt::Debug for InboxEntry {
@@ -356,144 +416,135 @@ impl Session {
         }
     }
 
-    /// Loads the inbox and returns its size (`totalNumber`).
+    /// Reloads a box and returns its size (`totalNumber`).
     ///
     /// The firmware only fills the message box on a page 0 selection, as
     /// the web UI does when opening the inbox: before it, `totalNumber` reads
     /// 0 whatever the number of stored messages.
-    pub(crate) async fn inbox_total(&mut self) -> Result<u32> {
-        self.select_page(0).await?;
-        let data = self.act(&Act::get(BOX_OID, &[])).await?;
+    async fn box_total<E: BoxEntry>(&mut self) -> Result<u32> {
+        self.select_page::<E>(0).await?;
+        let data = self.act(&Act::get(E::BOX_OID, &[])).await?;
         let obj = as_list(data).into_iter().next().unwrap_or_default();
         int_attr(&obj, "totalNumber")
             .and_then(|n| u32::try_from(n).ok())
-            .ok_or_else(|| Error::Protocol("incorrect or missing inbox totalNumber".into()))
+            .ok_or_else(|| {
+                Error::Protocol(format!("incorrect or missing {} totalNumber", E::BOX_OID))
+            })
     }
 
-    /// Selects an inbox page (1-based; 0 reloads the box). The firmware
+    /// Selects a page of a box (1-based; 0 reloads the box). The firmware
     /// ignores the attribute unless spelled `PageNumber`, like the web UI.
-    async fn select_page(&mut self, page: u32) -> Result<()> {
-        let act = Act::set(BOX_OID)
+    async fn select_page<E: BoxEntry>(&mut self, page: u32) -> Result<()> {
+        let act = Act::set(E::BOX_OID)
             .attr("PageNumber", page.to_string())
             .replay_safe(true);
         self.act(&act).await.map(|_| ())
     }
 
-    async fn inbox_page(&mut self, page: u32) -> Result<Vec<InboxEntry>> {
-        self.select_page(page).await?;
-        let data = self
-            .act(&Act::get_list(
-                ENTRY_OID,
-                &["index", "from", "content", "receivedTime", "unread"],
-            ))
-            .await?;
+    /// Selects a page of a box and lists its entries.
+    async fn read_page<E: BoxEntry>(&mut self, page: u32) -> Result<Vec<E>> {
+        self.select_page::<E>(page).await?;
+        let data = self.act(&Act::get_list(E::ENTRY_OID, E::FIELDS)).await?;
         let mut entries = Vec::new();
         for obj in as_list(data) {
             let index = int_attr(&obj, "index").and_then(|i| u32::try_from(i).ok());
             let stack = str_attr(&obj, "stack");
             let (Some(index), Some(stack)) = (index, stack) else {
-                warn!(page, "inbox entry without index or stack, skipped");
+                warn!(
+                    page,
+                    oid = E::ENTRY_OID,
+                    "entry without index or stack, skipped"
+                );
                 continue;
             };
-            let received_time = str_attr(&obj, "receivedTime")
-                .unwrap_or_default()
-                .to_owned();
-            entries.push(InboxEntry {
-                index,
-                from: str_attr(&obj, "from").unwrap_or_default().to_owned(),
-                content: decode_sms_text(str_attr(&obj, "content").unwrap_or_default()),
-                received_at: parse_device_time(&received_time),
-                received_time,
-                unread: str_attr(&obj, "unread") == Some("1"),
-                location: EntryLocation {
-                    page,
-                    stack: stack.to_owned(),
-                },
-            });
+            let location = EntryLocation {
+                page,
+                stack: stack.to_owned(),
+            };
+            entries.push(E::from_listing(&obj, index, location));
         }
         Ok(entries)
     }
 
-    pub(crate) async fn inbox(&mut self) -> Result<Vec<InboxEntry>> {
-        let total = self.inbox_total().await?;
+    /// Lists a whole box, page by page.
+    async fn list<E: BoxEntry>(&mut self) -> Result<Vec<E>> {
+        let total = self.box_total::<E>().await?;
         let pages = total.div_ceil(INBOX_PAGE_SIZE).min(MAX_PAGES);
         // `total` comes from the device, which may report a filler such as
         // 268435455: size the listing by the pages actually read.
-        let mut all: Vec<InboxEntry> = Vec::with_capacity((pages * INBOX_PAGE_SIZE) as usize);
+        let mut all: Vec<E> = Vec::with_capacity((pages * INBOX_PAGE_SIZE) as usize);
         for page in 1..=pages {
-            for entry in self.inbox_page(page).await? {
+            for entry in self.read_page::<E>(page).await? {
                 // Guard against firmwares ignoring the page selection.
-                if !all
-                    .iter()
-                    .any(|e| e.index == entry.index && e.location.stack == entry.location.stack)
-                {
+                if !all.iter().any(|e| {
+                    e.index() == entry.index() && e.location().stack == entry.location().stack
+                }) {
                     all.push(entry);
                 }
             }
         }
         if total > 0 && all.is_empty() {
-            return Err(Error::Protocol(
-                "nonempty inbox returned no readable entries".into(),
-            ));
+            return Err(Error::Protocol(format!(
+                "nonempty {} returned no readable entries",
+                E::BOX_OID
+            )));
         }
         if all.len() != total as usize {
             debug!(
+                oid = E::BOX_OID,
                 total,
                 read = all.len(),
-                "inbox size differs from totalNumber"
+                "box size differs from totalNumber"
             );
         }
         Ok(all)
     }
 
     async fn mark_read(&mut self, location: &EntryLocation) -> Result<()> {
-        self.select_page(location.page).await?;
-        let act = Act::set(ENTRY_OID)
+        self.select_page::<InboxEntry>(location.page).await?;
+        let act = Act::set(InboxEntry::ENTRY_OID)
             .stack(location.stack.as_str())
             .attr("unread", "0")
             .replay_safe(true);
         self.act(&act).await.map(|_| ())
     }
 
-    async fn delete_resolved(
+    /// Reloads the box, reads `page`, and deletes the first entry `matches`
+    /// accepts, if any.
+    async fn delete_on_page<E: BoxEntry>(
         &mut self,
-        select: &mut impl FnMut(&[InboxEntry]) -> Option<usize>,
-    ) -> Result<Option<InboxEntry>> {
-        let entries = self
-            .inbox()
+        page: u32,
+        matches: &impl Fn(&E) -> bool,
+    ) -> Result<Option<E>> {
+        const NOT_CONFIRMED: &str = "cannot confirm the entry to delete, nothing deleted";
+        // The page view may be a snapshot of the box taken at its last
+        // reload: without a fresh one, an SMS arrived since then could sit
+        // at the stack of the confirmed entry.
+        self.select_page::<E>(0)
             .await
-            .map_err(|e| e.before_effect("cannot list the inbox, nothing deleted"))?;
-        let Some(entry) = select(&entries).and_then(|i| entries.get(i)) else {
+            .map_err(|e| e.before_effect(NOT_CONFIRMED))?;
+        // A stack can change when selecting the page again. Use the stack
+        // reported by this read, with no page selection in between.
+        let entries = self
+            .read_page::<E>(page)
+            .await
+            .map_err(|e| e.before_effect(NOT_CONFIRMED))?;
+        let Some(entry) = entries.into_iter().find(|e| matches(e)) else {
             return Ok(None);
         };
-        // A stack can change when selecting the page again. Use the stack
-        // reported by the last read, with no intervening page selection.
-        let page = self
-            .inbox_page(entry.location.page)
-            .await
-            .map_err(|e| e.before_effect("cannot confirm selected inbox entry, nothing deleted"))?;
-        let Some(confirmed) = page.into_iter().find(|candidate| {
-            candidate.index == entry.index
-                && candidate.from == entry.from
-                && candidate.content == entry.content
-                && candidate.received_time == entry.received_time
-        }) else {
-            return Err(Error::Protocol("selected inbox entry changed".into())
-                .before_effect("cannot confirm selected inbox entry, nothing deleted"));
-        };
-        self.delete_selected(&confirmed.location.stack).await?;
-        Ok(Some(confirmed))
+        self.delete_selected::<E>(&entry.location().stack).await?;
+        Ok(Some(entry))
     }
 
-    async fn delete_at(&mut self, location: &EntryLocation) -> Result<()> {
-        self.select_page(location.page)
+    async fn delete_at<E: BoxEntry>(&mut self, location: &EntryLocation) -> Result<()> {
+        self.select_page::<E>(location.page)
             .await
-            .map_err(|e| e.before_effect("cannot select inbox page, nothing deleted"))?;
-        self.delete_selected(&location.stack).await
+            .map_err(|e| e.before_effect("cannot select the page, nothing deleted"))?;
+        self.delete_selected::<E>(&location.stack).await
     }
 
-    async fn delete_selected(&mut self, stack: &str) -> Result<()> {
-        let act = Act::new(crate::Operation::Do, ENTRY_OID).stack(stack);
+    async fn delete_selected<E: BoxEntry>(&mut self, stack: &str) -> Result<()> {
+        let act = Act::new(crate::Operation::Do, E::ENTRY_OID).stack(stack);
         self.act(&act).await.map(|_| ())
     }
 }
@@ -542,12 +593,12 @@ impl Client {
     /// Number of messages in the inbox (`totalNumber`), after reloading the
     /// box (a page 0 selection).
     pub async fn inbox_total(&mut self) -> Result<u32> {
-        run_session!(self, s => s.inbox_total().await)
+        run_session!(self, s => s.box_total::<InboxEntry>().await)
     }
 
     /// Reads the whole inbox, page by page.
     pub async fn inbox(&mut self) -> Result<Vec<InboxEntry>> {
-        run_session!(self, s => s.inbox().await)
+        run_session!(self, s => s.list::<InboxEntry>().await)
     }
 
     /// Marks an entry as read.
@@ -556,24 +607,37 @@ impl Client {
     }
 
     /// Deletes the entry at `location`, as is. Prefer
-    /// [`Client::delete_sms_resolved`] when the location may be stale.
+    /// [`Client::delete_sms_on_page`] when the location may be stale.
     pub async fn delete_sms(&mut self, location: &EntryLocation) -> Result<()> {
-        run_session!(self, s => s.delete_at(location).await)
+        run_session!(self, s => s.delete_at::<InboxEntry>(location).await)
     }
 
-    /// Lists the inbox, lets `select` pick the entry to delete (or none),
-    /// and confirms its identity on the selected page before deleting it.
-    /// Returns the deleted entry. Confirmation and deletion are separate
-    /// device requests, so the inbox can still change between them.
+    /// Deletes an inbox entry after confirming it, in four requests:
+    /// reloads the box (a page 0 selection), selects `page`, lists it, and
+    /// deletes the first entry that `matches` accepts, with the stack
+    /// reported by that listing. Returns the deleted entry, or `None` when no
+    /// entry of the page matches (gone, or moved to another page): nothing
+    /// was deleted then.
+    ///
+    /// Confirmation and deletion are separate requests, so an inbox change
+    /// between them can still make the deletion hit another entry.
+    ///
+    /// Entries are listed newest first, and a deletion moves the entries
+    /// listed after it one place toward the first page. To delete several
+    /// entries of one listing without listing the inbox again, delete them
+    /// from the last one backwards: each deletion then leaves the remaining
+    /// ones on their page. A message arriving in the meantime moves every
+    /// entry one place toward the last page, so the last entry of a page can
+    /// be missed (`None`).
     ///
     /// If the session is rejected before the delete executes, the whole
-    /// sequence (listing included) runs again after re-login, so the
-    /// selection is always made on fresh data.
-    pub async fn delete_sms_resolved(
+    /// sequence runs again after re-login.
+    pub async fn delete_sms_on_page(
         &mut self,
-        mut select: impl FnMut(&[InboxEntry]) -> Option<usize>,
+        page: u32,
+        matches: impl Fn(&InboxEntry) -> bool,
     ) -> Result<Option<InboxEntry>> {
-        run_session!(self, s => s.delete_resolved(&mut select).await)
+        run_session!(self, s => s.delete_on_page(page, &matches).await)
     }
 }
 

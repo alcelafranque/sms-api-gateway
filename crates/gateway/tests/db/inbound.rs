@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use gateway::api::dev::DevModem;
@@ -10,6 +11,7 @@ use gateway::workers::inbound::{InboundPoller, PollState};
 use gateway::workers::outbound::OutboundWorker;
 use modem::{InboundSms, InboxRef, MockModem, ModemError, ModemStatus, SendOutcome, SmsModem};
 use sqlx::PgPool;
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::{config, create_app, deliveries, modem, queue, wake};
@@ -270,6 +272,101 @@ async fn unconfirmed_deletions_do_not_swallow_later_undated_sms(pool: PgPool) {
     receive(1);
     poller.poll_once(&mut state).await.unwrap();
     assert_eq!(inbound(&pool).await.len(), 5);
+}
+
+/// Mock device that logs sends and deletions, and holds the first deletion
+/// until `resume` is notified.
+#[derive(Default)]
+struct HeldDeletion {
+    device: MockModem,
+    ops: Mutex<Vec<&'static str>>,
+    deleting: Notify,
+    resume: Notify,
+}
+
+#[async_trait]
+impl SmsModem for HeldDeletion {
+    async fn send(&self, to: &str, text: &str) -> modem::Result<SendOutcome> {
+        self.ops.lock().unwrap().push("send");
+        self.device.send(to, text).await
+    }
+
+    async fn unread_count(&self) -> modem::Result<u32> {
+        self.device.unread_count().await
+    }
+
+    async fn inbox(&self) -> modem::Result<Vec<InboundSms>> {
+        self.device.inbox().await
+    }
+
+    async fn delete(&self, inbox_ref: &InboxRef) -> modem::Result<bool> {
+        let first = {
+            let mut ops = self.ops.lock().unwrap();
+            ops.push("delete");
+            ops.len() == 1
+        };
+        if first {
+            self.deleting.notify_one();
+            self.resume.notified().await;
+        }
+        self.device.delete(inbox_ref).await
+    }
+
+    async fn status(&self) -> modem::Result<ModemStatus> {
+        self.device.status().await
+    }
+}
+
+#[sqlx::test(migrator = "gateway::db::MIGRATOR")]
+async fn sends_and_pause_do_not_wait_for_every_deletion(pool: PgPool) {
+    let device = Arc::new(HeldDeletion::default());
+    let handle = Arc::new(ModemHandle::new(
+        device.clone(),
+        Default::default(),
+        Duration::from_secs(5),
+    ));
+    let (app, _) = create_app(&pool, "otp", None, &[], false).await;
+    device.device.inject_inbound("+33700000000", "one");
+    device.device.inject_inbound("+33700000000", "two");
+    let poller = poller(&pool, &handle, InboundConfig::default());
+    let poll = tokio::spawn(async move {
+        let mut state = PollState::default();
+        let polled = poller.poll_once(&mut state).await.unwrap();
+        (poller, state, polled)
+    });
+
+    // While the first deletion holds the device, a send and a pause wait
+    // for it.
+    device.deleting.notified().await;
+    queue(&pool, app.id, "+33612345678", "code 1234").await;
+    let worker = OutboundWorker {
+        pool: pool.clone(),
+        modem: handle.clone(),
+        config: config().outbound,
+        wake: wake(),
+        webhook_wake: wake(),
+    };
+    let send = tokio::spawn(async move { worker.step().await.unwrap() });
+    let pause = tokio::spawn({
+        let handle = handle.clone();
+        async move { handle.pause(None).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    device.resume.notify_one();
+
+    // Both run right after that deletion, and the pause stops the others.
+    let (poller, mut state, polled) = poll.await.unwrap();
+    assert!(polled);
+    send.await.unwrap();
+    pause.await.unwrap();
+    assert_eq!(*device.ops.lock().unwrap(), ["delete", "send"]);
+    assert_eq!(inbound(&pool).await.len(), 2);
+    assert_eq!(device_inbox(device.as_ref()).await, 1);
+
+    handle.resume();
+    poller.poll_once(&mut state).await.unwrap();
+    assert_eq!(device_inbox(device.as_ref()).await, 0);
+    assert_eq!(inbound(&pool).await.len(), 2);
 }
 
 #[sqlx::test(migrator = "gateway::db::MIGRATOR")]
