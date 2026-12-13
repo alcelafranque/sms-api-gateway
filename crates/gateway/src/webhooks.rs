@@ -5,6 +5,8 @@
 //! signature is `X-Signature: sha256=<hex(hmac_sha256(secret,
 //! "<X-Timestamp>.<raw body>"))>`.
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,7 +16,7 @@ use serde::Serialize;
 use sha2::Sha256;
 use sqlx::{PgConnection, PgPool};
 use tokio::sync::Notify;
-use tokio::task::JoinSet;
+use tokio::task::{Id, JoinError, JoinSet};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -94,6 +96,7 @@ pub fn sign(secret: &str, timestamp: i64, body: &[u8]) -> String {
 #[derive(sqlx::FromRow)]
 struct Claimed {
     id: Uuid,
+    app_id: Uuid,
     event_type: String,
     payload: serde_json::Value,
     attempts: i32,
@@ -126,72 +129,110 @@ impl Dispatcher {
         })
     }
 
+    /// Attempts due deliveries until `shutdown`, keeping up to
+    /// `concurrency` of them in flight: a slot is refilled as soon as its
+    /// delivery finishes. In-flight requests are short (bounded by the HTTP
+    /// timeout) and run to completion on shutdown, so their outcome is
+    /// recorded.
     pub async fn run(self, shutdown: CancellationToken) {
         let this = Arc::new(self);
         let idle = Duration::from_millis(this.config.poll_interval_ms);
-        loop {
-            let busy = match this.dispatch_once().await {
-                Ok(n) => n > 0,
-                Err(e) => {
-                    tracing::error!(error = %e, "webhook claim failed");
-                    false
-                }
-            };
-            if shutdown.is_cancelled() {
-                break;
+        let mut in_flight = InFlight::default();
+        while !shutdown.is_cancelled() {
+            in_flight.reap();
+            if let Err(e) = this.fill(&mut in_flight).await {
+                tracing::error!(error = %e, "webhook claim failed");
             }
-            if !busy {
-                tokio::select! {
-                    _ = shutdown.cancelled() => break,
-                    _ = this.wake.notified() => {}
-                    _ = tokio::time::sleep(idle) => {}
-                }
+            // Claim again as soon as a slot frees up. While a slot is free,
+            // also on new events, and periodically for retries that became
+            // due.
+            let free = in_flight.len() < this.config.concurrency;
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                Some(()) = in_flight.join_next() => {}
+                _ = this.wake.notified(), if free => {}
+                _ = tokio::time::sleep(idle), if free => {}
             }
         }
+        while in_flight.join_next().await.is_some() {}
         tracing::info!("webhook dispatcher stopped");
     }
 
-    /// Processes one batch of due deliveries; returns how many were
-    /// claimed. In-flight requests are short (bounded by the HTTP
-    /// timeout) and always run to completion so their outcome is recorded.
+    /// Claims due deliveries for every slot, waits for them to finish and
+    /// returns how many were claimed. `run` instead refills each slot as
+    /// soon as it frees up.
     pub async fn dispatch_once(self: &Arc<Self>) -> sqlx::Result<usize> {
-        let claimed = self.claim().await?;
+        let mut in_flight = InFlight::default();
+        let n = self.fill(&mut in_flight).await?;
+        while in_flight.join_next().await.is_some() {}
+        Ok(n)
+    }
+
+    /// Claims due deliveries for the free slots and starts them; returns how
+    /// many were claimed. Only what can start right away is claimed, so a
+    /// lease never runs out while its delivery waits for a slot.
+    async fn fill(self: &Arc<Self>, in_flight: &mut InFlight) -> sqlx::Result<usize> {
+        let free = self.config.concurrency.saturating_sub(in_flight.len());
+        if free == 0 {
+            return Ok(0);
+        }
+        let claimed = self.claim(free, &in_flight.per_app).await?;
         let n = claimed.len();
-        let mut tasks = JoinSet::new();
         for delivery in claimed {
             let this = self.clone();
-            tasks.spawn(async move { this.deliver(delivery).await });
-        }
-        while let Some(res) = tasks.join_next().await {
-            if let Err(e) = res {
-                tracing::error!(error = %e, "webhook task panicked");
-            }
+            in_flight.spawn(delivery.app_id, async move { this.deliver(delivery).await });
         }
         Ok(n)
     }
 
-    /// Leases due deliveries: pushing `next_attempt_at` forward hides them
-    /// from other dispatchers while being attempted and lets them come back
-    /// if this process dies.
-    async fn claim(&self) -> sqlx::Result<Vec<Claimed>> {
+    /// Leases up to `limit` due deliveries: pushing `next_attempt_at`
+    /// forward hides them from other dispatchers while being attempted and
+    /// lets them come back if this process dies.
+    ///
+    /// The claim is fair across apps. An app never has more than
+    /// [`per_app_limit`] deliveries in flight (`in_flight` counts those
+    /// already running), so a receiver that hangs cannot hold every slot.
+    /// The due deliveries of each app are ranked by due time and an app's
+    /// n-th slot is served before any app's (n+1)-th, so the backlog of one
+    /// app does not delay the events of the others.
+    async fn claim(
+        &self,
+        limit: usize,
+        in_flight: &HashMap<Uuid, usize>,
+    ) -> sqlx::Result<Vec<Claimed>> {
         let lease = (self.config.timeout_secs + self.config.connect_timeout_secs + 30) as f64;
+        let (apps, counts): (Vec<Uuid>, Vec<i64>) =
+            in_flight.iter().map(|(&app, &n)| (app, n as i64)).unzip();
         sqlx::query_as(
-            "WITH due AS (
-                SELECT id FROM webhook_deliveries
-                WHERE status = 'pending' AND next_attempt_at <= now()
-                ORDER BY next_attempt_at
+            "WITH ranked AS (
+                SELECT d.id, d.next_attempt_at,
+                       COALESCE(f.n, 0) + row_number() OVER (
+                           PARTITION BY d.app_id ORDER BY d.next_attempt_at, d.id
+                       ) AS slot
+                FROM webhook_deliveries d
+                LEFT JOIN unnest($3::uuid[], $4::int8[]) AS f (app_id, n)
+                       ON f.app_id = d.app_id
+                WHERE d.status = 'pending' AND d.next_attempt_at <= now()
+             ),
+             due AS (
+                SELECT d.id FROM webhook_deliveries d JOIN ranked r ON r.id = d.id
+                WHERE r.slot <= $5 AND d.status = 'pending' AND d.next_attempt_at <= now()
+                ORDER BY r.slot, r.next_attempt_at, d.id
                 LIMIT $1
-                FOR UPDATE SKIP LOCKED
+                FOR UPDATE OF d SKIP LOCKED
              )
              UPDATE webhook_deliveries d
              SET next_attempt_at = now() + make_interval(secs => $2), updated_at = now()
              FROM due, apps a
              WHERE d.id = due.id AND a.id = d.app_id
-             RETURNING d.id, d.event_type, d.payload, d.attempts, d.created_at,
+             RETURNING d.id, d.app_id, d.event_type, d.payload, d.attempts, d.created_at,
                        a.enabled, a.webhook_url, a.webhook_secret",
         )
-        .bind(self.config.concurrency as i64)
+        .bind(limit as i64)
         .bind(lease)
+        .bind(apps)
+        .bind(counts)
+        .bind(per_app_limit(self.config.concurrency) as i64)
         .fetch_all(&self.pool)
         .await
     }
@@ -331,6 +372,66 @@ impl Dispatcher {
         .await;
         if let Err(e) = res {
             tracing::error!(error = %e, "cannot update webhook delivery");
+        }
+    }
+}
+
+/// Deliveries one app may have in flight: half of the slots, rounded up,
+/// so that a slow or unreachable receiver leaves the others to the other
+/// apps.
+fn per_app_limit(concurrency: usize) -> usize {
+    concurrency.div_ceil(2)
+}
+
+/// Deliveries being attempted by this process, counted per app.
+#[derive(Default)]
+struct InFlight {
+    tasks: JoinSet<()>,
+    app_of: HashMap<Id, Uuid>,
+    per_app: HashMap<Uuid, usize>,
+}
+
+impl InFlight {
+    fn len(&self) -> usize {
+        self.tasks.len()
+    }
+
+    fn spawn(&mut self, app_id: Uuid, task: impl Future<Output = ()> + Send + 'static) {
+        let handle = self.tasks.spawn(task);
+        self.app_of.insert(handle.id(), app_id);
+        *self.per_app.entry(app_id).or_default() += 1;
+    }
+
+    /// Waits for a delivery to finish; `None` when none is in flight.
+    async fn join_next(&mut self) -> Option<()> {
+        let res = self.tasks.join_next_with_id().await?;
+        self.release(res);
+        Some(())
+    }
+
+    /// Frees the slots of the deliveries that already finished.
+    fn reap(&mut self) {
+        while let Some(res) = self.tasks.try_join_next_with_id() {
+            self.release(res);
+        }
+    }
+
+    fn release(&mut self, res: Result<(Id, ()), JoinError>) {
+        let id = match res {
+            Ok((id, ())) => id,
+            Err(e) => {
+                tracing::error!(error = %e, "webhook task panicked");
+                e.id()
+            }
+        };
+        let Some(app_id) = self.app_of.remove(&id) else {
+            return;
+        };
+        if let Entry::Occupied(mut n) = self.per_app.entry(app_id) {
+            *n.get_mut() -= 1;
+            if *n.get() == 0 {
+                n.remove();
+            }
         }
     }
 }

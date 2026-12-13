@@ -296,10 +296,18 @@ id that receivers use for deduplication. An event is only created when the
 app is enabled and has a webhook URL at that moment; its payload is a
 snapshot of the message at that time.
 
-The dispatcher claims up to `webhooks.concurrency` due deliveries at a
-time. It leases them by pushing `next_attempt_at` forward (HTTP timeouts
-plus 30 s), so a delivery claimed by a process that dies becomes due again.
-Each HTTP attempt is logged in `webhook_attempts`. A failed attempt
+The dispatcher keeps up to `webhooks.concurrency` deliveries in flight and
+claims a new one as soon as a slot frees up, so a slow request only holds
+its own slot. It claims no more deliveries than it has free slots, and
+leases them by pushing `next_attempt_at` forward (HTTP timeouts plus 30 s),
+so a delivery claimed by a process that dies becomes due again. Claims are
+fair across apps: an app never has more than half of the slots (rounded up)
+in flight, and the oldest due delivery of each app goes before the second
+one of any app. A receiver that hangs or times out therefore slows down its
+own app's events, not those of the other apps. On shutdown, the dispatcher
+stops claiming and waits for the requests in flight, within
+`server.shutdown_timeout_secs`. Each HTTP attempt is logged in
+`webhook_attempts`. A failed attempt
 schedules the next one following `webhooks.retry_schedule_secs` (the last
 delay repeats); a delivery that would be retried after
 `created_at + webhooks.max_age_secs` is abandoned as `failed`. Deliveries

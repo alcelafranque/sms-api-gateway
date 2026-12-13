@@ -161,7 +161,7 @@ Prefixes are compared with the normalized E.164 recipient.
 | `connect_timeout_secs` | `5` | Connect timeout. |
 | `retry_schedule_secs` | `[10, 60, 600, 3600]` | Delays between attempts; the last one repeats until `max_age_secs`. |
 | `max_age_secs` | `86400` | A delivery still failing this long after the event was created is abandoned. |
-| `concurrency` | `8` | Deliveries attempted in parallel. |
+| `concurrency` | `8` | Deliveries attempted in parallel. One app gets at most half of them (rounded up), so that a slow receiver does not hold up the other apps. |
 | `poll_interval_ms` | `2000` | Interval between two checks for due deliveries when idle. |
 
 ### `[retention]`

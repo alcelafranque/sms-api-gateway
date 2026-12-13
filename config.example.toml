@@ -115,7 +115,8 @@ connect_timeout_secs = 5
 retry_schedule_secs = [10, 60, 600, 3600]
 # A delivery still failing this long after its creation is abandoned.
 max_age_secs = 86400
-# Deliveries attempted in parallel.
+# Deliveries attempted in parallel. One app gets at most half of them
+# (rounded up), so that a slow receiver does not hold up the other apps.
 concurrency = 8
 poll_interval_ms = 2000
 
