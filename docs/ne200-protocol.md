@@ -77,9 +77,17 @@ signature of the session.
 ### Session key
 
 The client generates an AES-128 key and an IV as ASCII digit strings, whose
-bytes are used directly as key material. Like the web UI, the driver takes
-the current time in milliseconds followed by a random 9-digit number,
-truncated to 16 characters, drawn independently for the key and the IV.
+bytes are used directly as key material: 16 digits for the key, 16 for the
+CBC IV, 12 for the GCM nonce.
+
+The web UI builds each of them from the current time in milliseconds
+followed by a random 9-digit number, truncated to the required length. That
+leaves only 3 random digits in the key and in the CBC IV, and none in the
+GCM nonce: someone who captured a login (plain HTTP by default) knows the
+time within seconds and can find the key by brute force, then decrypt the
+password and all the traffic of the session. The driver keeps the format but
+draws every digit, of the key and of the IV, from a cryptographically secure
+generator. A 16-digit key still holds only about 53 bits.
 
 ### Session cipher variants
 
@@ -110,10 +118,17 @@ other acts: h=<hash>&s=<seq + len(data)>
 - On GCM firmwares, `key` and `iv` are base64 encoded in the login
   signature; on CBC firmwares they are sent as is.
 
-With raw RSA, the text is cut into 64-byte blocks (the modulus length).
-Each block is right-padded with zero bytes to 64 bytes, read as a
-big-endian integer `m`, and encrypted as `m^e mod n`. Each result is
-written as 128 lowercase hex digits, and the blocks are concatenated.
+The text is encrypted in chunks, and each chunk gives one 64-byte block
+(the modulus length), written as 128 lowercase hex digits. The blocks are
+concatenated.
+
+- Raw RSA: the text is cut into 64-byte chunks. Each chunk is right-padded
+  with zero bytes to 64 bytes, read as a big-endian integer `m`, and
+  encrypted as `m^e mod n`.
+- RSA-OAEP: the text is cut into chunks of `k - 42` bytes, where `k` is the
+  modulus length, that is 22 bytes for a 512-bit key (the most OAEP with
+  SHA-1 can carry in one block). Each chunk is OAEP-padded with a fresh
+  random seed, then encrypted.
 
 ### Request body
 
