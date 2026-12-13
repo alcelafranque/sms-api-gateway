@@ -114,38 +114,41 @@ pub async fn retention(pool: PgPool, config: RetentionConfig, shutdown: Cancella
             _ = shutdown.cancelled() => break,
             _ = ticker.tick() => {}
         }
-        if let Err(e) = purge(&pool, &config, &shutdown).await {
-            tracing::error!(error = %e, "retention job failed");
-        }
+        purge(&pool, &config, &shutdown).await;
     }
 }
 
-/// One run of the retention job. Stops between two batches once `shutdown`
-/// is cancelled; the next run picks up the remaining rows.
-pub async fn purge(
-    pool: &PgPool,
-    config: &RetentionConfig,
-    shutdown: &CancellationToken,
-) -> sqlx::Result<()> {
-    if config.message_body_days > 0 {
-        let days = config.message_body_days as i32;
+/// One run of the retention job. Each rule runs on its own, so that one
+/// failing does not keep the others from running. Stops between two
+/// batches once `shutdown` is cancelled; the next run picks up the
+/// remaining rows.
+pub async fn purge(pool: &PgPool, config: &RetentionConfig, shutdown: &CancellationToken) {
+    if let Some(days) = period(config.message_body_days) {
         let kind = "message_bodies";
-        let bodies = in_batches(pool, shutdown, kind, PURGE_BODIES, days).await?;
-        let payloads = in_batches(pool, shutdown, kind, PURGE_PAYLOAD_TEXTS, days).await?;
-        log_purged(kind, bodies + payloads);
+        let purged = async {
+            let bodies = in_batches(pool, shutdown, kind, PURGE_BODIES, days).await?;
+            let payloads = in_batches(pool, shutdown, kind, PURGE_PAYLOAD_TEXTS, days).await?;
+            Ok(bodies + payloads)
+        };
+        report(kind, purged.await);
     }
-    if config.message_days > 0 {
-        let days = config.message_days as i32;
-        let n = in_batches(pool, shutdown, "messages", DELETE_MESSAGES, days).await?;
-        log_purged("messages", n);
+    if let Some(days) = period(config.message_days) {
+        let kind = "messages";
+        let purged = in_batches(pool, shutdown, kind, DELETE_MESSAGES, days).await;
+        report(kind, purged);
     }
-    if config.webhook_days > 0 {
-        let days = config.webhook_days as i32;
+    if let Some(days) = period(config.webhook_days) {
         let kind = "webhook_deliveries";
-        let n = in_batches(pool, shutdown, kind, DELETE_WEBHOOK_DELIVERIES, days).await?;
-        log_purged(kind, n);
+        let purged = in_batches(pool, shutdown, kind, DELETE_WEBHOOK_DELIVERIES, days).await;
+        report(kind, purged);
     }
-    Ok(())
+}
+
+/// The `make_interval(days => ...)` argument of a retention period, `None`
+/// when the rule is disabled (`0`). Periods are range-checked at load; one
+/// that does not fit an `i32` could not match any row anyway.
+fn period(days: u32) -> Option<i32> {
+    i32::try_from(days).ok().filter(|&days| days > 0)
 }
 
 /// Runs a retention statement until a batch handles fewer than
@@ -177,8 +180,10 @@ async fn in_batches(
     Ok(total)
 }
 
-fn log_purged(kind: &'static str, n: u64) {
-    if n > 0 {
-        tracing::info!(kind, rows = n, "retention purge");
+fn report(kind: &'static str, purged: sqlx::Result<u64>) {
+    match purged {
+        Ok(0) => {}
+        Ok(rows) => tracing::info!(kind, rows, "retention purge"),
+        Err(e) => tracing::error!(kind, error = %e, "retention purge failed"),
     }
 }

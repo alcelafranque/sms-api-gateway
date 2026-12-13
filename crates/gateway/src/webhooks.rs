@@ -200,7 +200,11 @@ impl Dispatcher {
         limit: usize,
         in_flight: &HashMap<Uuid, usize>,
     ) -> sqlx::Result<Vec<Claimed>> {
-        let lease = (self.config.timeout_secs + self.config.connect_timeout_secs + 30) as f64;
+        let lease = self
+            .config
+            .timeout_secs
+            .saturating_add(self.config.connect_timeout_secs)
+            .saturating_add(30) as f64;
         let (apps, counts): (Vec<Uuid>, Vec<i64>) =
             in_flight.iter().map(|(&app, &n)| (app, n as i64)).unzip();
         sqlx::query_as(
@@ -324,13 +328,13 @@ impl Dispatcher {
 
         let schedule = &self.config.retry_schedule_secs;
         let delay = schedule[(d.attempts as usize).min(schedule.len() - 1)];
-        let next = Utc::now() + chrono::Duration::seconds(delay as i64);
-        if expired(next) {
-            tracing::warn!(event_id = %d.id, attempts, %error, "webhook abandoned");
-            metrics::counter!(m::WEBHOOK_DELIVERIES, "outcome" => "failed").increment(1);
-            self.finish(d.id, attempts, "failed", status_code, Some(&error), None)
-                .await;
-        } else {
+        // A retry too far ahead to be represented is past any age limit.
+        let next = i64::try_from(delay)
+            .ok()
+            .and_then(chrono::Duration::try_seconds)
+            .and_then(|delay| Utc::now().checked_add_signed(delay))
+            .filter(|&next| !expired(next));
+        if let Some(next) = next {
             tracing::info!(event_id = %d.id, attempts, %error, retry_in_secs = delay, "webhook failed, will retry");
             metrics::counter!(m::WEBHOOK_DELIVERIES, "outcome" => "retry").increment(1);
             self.finish(
@@ -342,6 +346,11 @@ impl Dispatcher {
                 Some(next),
             )
             .await;
+        } else {
+            tracing::warn!(event_id = %d.id, attempts, %error, "webhook abandoned");
+            metrics::counter!(m::WEBHOOK_DELIVERIES, "outcome" => "failed").increment(1);
+            self.finish(d.id, attempts, "failed", status_code, Some(&error), None)
+                .await;
         }
     }
 

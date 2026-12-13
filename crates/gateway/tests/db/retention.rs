@@ -52,7 +52,7 @@ async fn purge_goes_through_every_batch_and_spares_messages_in_flight(pool: PgPo
         ..RetentionConfig::default()
     };
     let shutdown = CancellationToken::new();
-    workers::purge(&pool, &config, &shutdown).await.unwrap();
+    workers::purge(&pool, &config, &shutdown).await;
 
     // (status, messages, with a text, with a purge time)
     let messages: Vec<(String, i64, i64, i64)> = sqlx::query_as(
@@ -78,7 +78,7 @@ async fn purge_goes_through_every_batch_and_spares_messages_in_flight(pool: PgPo
     assert_eq!(deliveries, (5000, 2500, 0));
 
     config.webhook_days = 30;
-    workers::purge(&pool, &config, &shutdown).await.unwrap();
+    workers::purge(&pool, &config, &shutdown).await;
     let left: i64 = sqlx::query_scalar("SELECT count(*) FROM webhook_deliveries")
         .fetch_one(&pool)
         .await

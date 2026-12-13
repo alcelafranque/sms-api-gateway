@@ -130,7 +130,7 @@ Required when `kind = "tplink"`.
 | `retry_base_secs` | `10` | Backoff base: the delay after attempt *n* is `retry_base_secs * 2^(n-1)`... |
 | `retry_max_secs` | `600` | ...capped at this value. |
 | `sending_stale_secs` | `600` | A message left in `sending` longer than this (gateway crash during a send) is moved to `unknown`. Must exceed `modem.op_timeout_secs`. |
-| `idle_poll_ms` | `1000` | Queue polling interval when idle. New messages wake the worker anyway. |
+| `idle_poll_ms` | `1000` | Queue polling interval when idle (minimum 100). New messages wake the worker anyway. |
 
 ### `[inbound]`
 
@@ -139,7 +139,7 @@ Required when `kind = "tplink"`.
 | `poll_interval_secs` | `15` | Interval between two unread-count checks. |
 | `full_scan_interval_secs` | `600` | Full inbox scan even when the device reports no unread message. |
 | `delete_after_ingest` | `true` | Delete messages from the device once stored. The device inbox is small and new SMS are lost when it is full. |
-| `reply_window_hours` | `72` | Reply correlation: an inbound SMS matching no keyword goes to the app that last sent to the same number within this window. |
+| `reply_window_hours` | `72` | Reply correlation: an inbound SMS matching no keyword goes to the app that last sent to the same number within this window. `0` disables reply correlation. |
 | `default_app` | unset | Name of the app receiving inbound SMS that match no keyword nor reply. Unset: such messages are only stored. |
 
 ### `[validation]`
@@ -161,8 +161,8 @@ Prefixes are compared with the normalized E.164 recipient.
 | `connect_timeout_secs` | `5` | Connect timeout. |
 | `retry_schedule_secs` | `[10, 60, 600, 3600]` | Delays between attempts; the last one repeats until `max_age_secs`. |
 | `max_age_secs` | `86400` | A delivery still failing this long after the event was created is abandoned. |
-| `concurrency` | `8` | Deliveries attempted in parallel. One app gets at most half of them (rounded up), so that a slow receiver does not hold up the other apps. |
-| `poll_interval_ms` | `2000` | Interval between two checks for due deliveries when idle. |
+| `concurrency` | `8` | Deliveries attempted in parallel (1 to 1000). One app gets at most half of them (rounded up), so that a slow receiver does not hold up the other apps. |
+| `poll_interval_ms` | `2000` | Interval between two checks for due deliveries when idle (minimum 100). |
 
 ### `[retention]`
 
@@ -188,9 +188,25 @@ Start-up fails when:
 - `validation.default_region` is not a known region;
 - a prefix in `allowed_prefixes` / `denied_prefixes` is not `+` followed by
   digits;
-- `validation.max_segments` is outside 1..=255;
 - `webhooks.retry_schedule_secs` is empty;
-- `outbound.max_attempts` or `webhooks.concurrency` is 0.
+- a number is outside its range:
+
+| Keys | Accepted values |
+|---|---|
+| `server.request_timeout_secs`, `server.body_limit_bytes`, `database.max_connections`, `outbound.max_attempts` | 1 or more |
+| `outbound.idle_poll_ms`, `webhooks.poll_interval_ms` | 100 or more |
+| `database.connect_timeout_secs`, `modem.op_timeout_secs`, `webhooks.timeout_secs`, `webhooks.connect_timeout_secs`, each delay of `webhooks.retry_schedule_secs` | 1 to 31536000 (one year) |
+| `modem.status_interval_secs`, `outbound.retry_base_secs`, `outbound.retry_max_secs`, `outbound.sending_stale_secs`, `inbound.poll_interval_secs`, `retention.interval_secs` | 0 to 31536000 (one year) |
+| `inbound.reply_window_hours` | 0 to 8760 (one year) |
+| `validation.max_segments` | 1 to 255 |
+| `webhooks.concurrency` | 1 to 1000 |
+| `retention.message_body_days`, `retention.message_days`, `retention.webhook_days` | 0 to 36500 (about 100 years) |
+
+A value of 0 where it is refused would make every request or device call
+time out or an idle worker poll the database in a loop. The upper limits
+keep durations within what timers, dates and database intervals can
+represent. Where `0` disables a feature (retention rules, reply
+correlation), it remains accepted.
 
 ## SMS length
 

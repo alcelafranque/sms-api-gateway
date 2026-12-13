@@ -2,7 +2,9 @@
 //! variables (`__` separates nesting levels, e.g.
 //! `SMS_GATEWAY__DATABASE__URL`, `SMS_GATEWAY__MODEM__TPLINK__PASSWORD`).
 
+use std::fmt::Display;
 use std::net::SocketAddr;
+use std::ops::{Bound, RangeBounds};
 use std::path::Path;
 
 use anyhow::{Context, bail};
@@ -11,6 +13,17 @@ use figment::providers::{Env, Format, Serialized, Toml};
 use serde::{Deserialize, Serialize};
 
 pub const ENV_PREFIX: &str = "SMS_GATEWAY__";
+
+/// Upper bound of the durations used in timers, timestamps and SQL
+/// intervals (one year): far larger values overflow them.
+const MAX_DURATION_SECS: u64 = 365 * 24 * 3600;
+/// Upper bound of the retention periods (about 100 years).
+const MAX_RETENTION_DAYS: u32 = 36_500;
+/// Lower bound of the idle polling intervals: below, an idle worker keeps
+/// querying the database.
+const MIN_POLL_INTERVAL_MS: u64 = 100;
+/// Upper bound of `webhooks.concurrency`.
+const MAX_CONCURRENCY: usize = 1000;
 
 /// String settings read verbatim from the environment: figment would
 /// otherwise parse values such as a numeric password into numbers.
@@ -387,20 +400,94 @@ impl Config {
                 bail!("validation prefixes must look like \"+33\", got {prefix:?}");
             }
         }
-        if !(1..=255).contains(&self.validation.max_segments) {
-            bail!("validation.max_segments must be between 1 and 255");
-        }
         if self.webhooks.retry_schedule_secs.is_empty() {
             bail!("webhooks.retry_schedule_secs must not be empty");
         }
-        if self.outbound.max_attempts < 1 {
-            bail!("outbound.max_attempts must be >= 1");
+        self.check_ranges()
+    }
+
+    /// Rejects numbers that would make every request or device call time
+    /// out, make an idle worker spin, or overflow a timer, a timestamp or
+    /// an SQL interval.
+    fn check_ranges(&self) -> anyhow::Result<()> {
+        let Config {
+            server: s,
+            database: d,
+            outbound: o,
+            inbound: i,
+            validation: v,
+            webhooks: w,
+            retention: r,
+            ..
+        } = self;
+        check("server.request_timeout_secs", s.request_timeout_secs, 1..)?;
+        check("server.body_limit_bytes", s.body_limit_bytes, 1..)?;
+        check("database.max_connections", d.max_connections, 1..)?;
+        check("outbound.max_attempts", o.max_attempts, 1..)?;
+        check("validation.max_segments", v.max_segments, 1..=255)?;
+        check("webhooks.concurrency", w.concurrency, 1..=MAX_CONCURRENCY)?;
+        let min_poll = MIN_POLL_INTERVAL_MS;
+        check("outbound.idle_poll_ms", o.idle_poll_ms, min_poll..)?;
+        check("webhooks.poll_interval_ms", w.poll_interval_ms, min_poll..)?;
+
+        // (key, value, minimum) of the durations in seconds.
+        let mut durations = vec![
+            ("database.connect_timeout_secs", d.connect_timeout_secs, 1),
+            ("outbound.retry_base_secs", o.retry_base_secs, 0),
+            ("outbound.retry_max_secs", o.retry_max_secs, 0),
+            ("outbound.sending_stale_secs", o.sending_stale_secs, 0),
+            ("inbound.poll_interval_secs", i.poll_interval_secs, 0),
+            ("webhooks.timeout_secs", w.timeout_secs, 1),
+            ("webhooks.connect_timeout_secs", w.connect_timeout_secs, 1),
+            ("retention.interval_secs", r.interval_secs, 0),
+        ];
+        if let Some(m) = &self.modem {
+            durations.push(("modem.status_interval_secs", m.status_interval_secs, 0));
+            durations.push(("modem.op_timeout_secs", m.op_timeout_secs, 1));
         }
-        if self.webhooks.concurrency == 0 {
-            bail!("webhooks.concurrency must be >= 1");
+        for &delay in &w.retry_schedule_secs {
+            durations.push(("webhooks.retry_schedule_secs", delay, 1));
+        }
+        for (key, value, min) in durations {
+            check(key, value, min..=MAX_DURATION_SECS)?;
+        }
+        let max_hours = MAX_DURATION_SECS / 3600;
+        check(
+            "inbound.reply_window_hours",
+            i.reply_window_hours,
+            ..=max_hours,
+        )?;
+
+        for (key, days) in [
+            ("retention.message_body_days", r.message_body_days),
+            ("retention.message_days", r.message_days),
+            ("retention.webhook_days", r.webhook_days),
+        ] {
+            if days > MAX_RETENTION_DAYS {
+                bail!("{key} must be <= {MAX_RETENTION_DAYS}, got {days} (0 disables the rule)");
+            }
         }
         Ok(())
     }
+}
+
+/// Fails with "`key` must be ..." unless `value` lies within `range`, whose
+/// bounds are inclusive.
+fn check<T: PartialOrd + Display>(
+    key: &str,
+    value: T,
+    range: impl RangeBounds<T>,
+) -> anyhow::Result<()> {
+    if range.contains(&value) {
+        return Ok(());
+    }
+    let expected = match (range.start_bound(), range.end_bound()) {
+        (Bound::Included(min), Bound::Included(max)) => format!("between {min} and {max}"),
+        (Bound::Included(min), Bound::Unbounded) => format!(">= {min}"),
+        (Bound::Unbounded, Bound::Included(max)) => format!("<= {max}"),
+        _ => unreachable!("ranges are inclusive"),
+    };
+    bail!("{key} must be {expected}, got {value}")
 }
 
 #[cfg(test)]
@@ -451,6 +538,35 @@ mod tests {
             jail.create_file("config.toml", BASE)?;
             jail.set_env("SMS_GATEWAY__SERVER__LSITEN", "0.0.0.0:1");
             assert!(Config::load(None).is_err(), "unknown key");
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn out_of_range_numbers_are_rejected() {
+        Jail::expect_with(|jail| {
+            jail.create_file("config.toml", BASE)?;
+            // 0 disables a retention rule.
+            jail.set_env("SMS_GATEWAY__RETENTION__MESSAGE_DAYS", "0");
+            Config::load(None).map_err(|e| format!("{e:#}"))?;
+            for (key, value) in [
+                // Would wrap to -1 day and delete every message at once.
+                ("retention.message_days", "4294967295"),
+                // Would overflow the date before which rows are purged.
+                ("retention.webhook_days", "3000000"),
+                ("server.request_timeout_secs", "0"),
+                ("modem.op_timeout_secs", "0"),
+                ("outbound.idle_poll_ms", "0"),
+                ("webhooks.poll_interval_ms", "0"),
+                ("webhooks.retry_schedule_secs", "[10, 9223372036854775807]"),
+                ("webhooks.concurrency", "100000"),
+            ] {
+                jail.clear_env();
+                let var = format!("{ENV_PREFIX}{}", key.replace('.', "__").to_uppercase());
+                jail.set_env(var, value);
+                let err = format!("{:#}", Config::load(None).unwrap_err());
+                assert!(err.starts_with(key), "{key} = {value}: {err}");
+            }
             Ok(())
         });
     }
