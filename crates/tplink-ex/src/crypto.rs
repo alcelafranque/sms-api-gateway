@@ -260,23 +260,26 @@ impl SessionCipher {
         }
     }
 
-    /// Generates key material the way the device web UI does: the current
-    /// time in milliseconds followed by a random 9-digit number, truncated to
-    /// the key / IV length (key and IV are drawn independently).
+    /// Generates fresh key material: ASCII digit strings, the format the
+    /// device web UI uses, with every digit drawn independently from a
+    /// cryptographically secure generator (the thread-local generator of
+    /// `rand`, seeded by the OS). The 16-digit key holds about 53 bits, the
+    /// most this format allows.
+    ///
+    /// The web UI builds each value from the current time in milliseconds
+    /// followed by a 9-digit random number, truncated to the key / IV length:
+    /// that leaves 3 random digits in a key or a CBC IV and none in a GCM
+    /// nonce, so whoever captured the login could find the key by brute
+    /// force.
     pub fn generate(mode: SessionMode) -> Self {
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or_default();
         let mut rng = rand::rng();
-        let mut draw = |len: usize| {
-            let r: u32 = rng.random_range(100_000_000..1_000_000_000);
-            let mut s = format!("{ts}{r}");
-            s.truncate(len);
-            s
+        let mut digits = |len: usize| -> String {
+            (0..len)
+                .map(|_| char::from(rng.random_range(b'0'..=b'9')))
+                .collect()
         };
-        let key = draw(Self::KEY_LEN);
-        let iv = draw(Self::iv_len(mode));
+        let key = digits(Self::KEY_LEN);
+        let iv = digits(Self::iv_len(mode));
         Self { mode, key, iv }
     }
 
@@ -581,6 +584,22 @@ mod tests {
             let sealed = c.seal("round trip");
             let body = sealed.data + sealed.tag.as_deref().unwrap_or("");
             assert_eq!(c.open(&body).unwrap(), "round trip");
+        }
+    }
+
+    #[test]
+    fn generated_key_material_is_random_in_every_position() {
+        // Material derived from the clock would share its leading digits
+        // across sessions opened within the same second.
+        for mode in [SessionMode::Cbc, SessionMode::Gcm] {
+            let samples: Vec<SessionCipher> =
+                (0..64).map(|_| SessionCipher::generate(mode)).collect();
+            let varies_everywhere = |pick: fn(&SessionCipher) -> &str| {
+                let first = pick(&samples[0]).as_bytes();
+                (0..first.len()).all(|i| samples.iter().any(|c| pick(c).as_bytes()[i] != first[i]))
+            };
+            assert!(varies_everywhere(|c| c.key.as_str()), "{mode:?} key");
+            assert!(varies_everywhere(|c| c.iv.as_str()), "{mode:?} iv");
         }
     }
 }
