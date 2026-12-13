@@ -398,7 +398,10 @@ Messages in `queued` or `sending` are never touched.
 | `message_days` | Deletes messages. Their webhook deliveries keep existing with `message_id = NULL`. |
 | `webhook_days` | Deletes finished (`delivered` or `failed`) webhook deliveries and their attempt log. |
 
-`0` disables a rule. With `inbound.delete_after_ingest = false`, keep
+`0` disables a rule. Each rule works through the old rows in batches of
+at most 1000, oldest first, each batch committed on its own: a large purge
+(after lowering a setting) does not hold locks for long. With
+`inbound.delete_after_ingest = false`, keep
 `message_days` longer than messages stay on the device: once a message row
 is deleted, its dedup key is gone and the next scan would ingest the
 message again.
@@ -448,15 +451,18 @@ Notable indexes: the idempotency key (unique, per app), the inbound dedup
 key (unique, inbound only, excluding released keys), inbound messages
 without a readable time whose key is held (partial), the outbound queue
 (partial, `queued`), stale sends (partial, `sending`), per-app listing
-`(app_id, created_at, id)`, and reply correlation by peer and attempt time
-on outbound rows.
+`(app_id, created_at, id)`, reply correlation by peer and attempt time
+on outbound rows, and creation time (all rows, and partial on rows whose
+text is not purged yet, for the retention job).
 
 ### `webhook_deliveries` and `webhook_attempts`
 
 One delivery row per event (`pending`, `delivered`, `failed`) with its JSON
 payload, attempt count, next attempt time and last result; one attempt row
 per HTTP request with the status code, error and duration. Deleting an app
-cascades to its deliveries.
+cascades to its deliveries. Deliveries are indexed by message, so that
+deleting a message (which sets their `message_id` to `NULL`) does not scan
+the table, and by creation time for the retention job.
 
 ### `gateway_settings`
 
