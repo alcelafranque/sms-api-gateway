@@ -186,7 +186,7 @@ spec:
         seccompProfile: { type: RuntimeDefault }
       containers:
         - name: sms-gateway
-          image: ghcr.io/alcelafranque/sms-api-gateway:1.0.0
+          image: ghcr.io/alcelafranque/sms-api-gateway:0.2.0
           args: ["serve"]
           env:
             - name: SMS_GATEWAY__DATABASE__URL
