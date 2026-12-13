@@ -233,9 +233,11 @@ async fn hanging_receiver_does_not_hold_up_other_apps(pool: PgPool) {
     for _ in 0..8 {
         backlog.push(enqueue(&pool, campaign.id).await);
     }
+    // The test releases the hanging requests itself: they must not time out
+    // first, however slow the machine, or their slots would be reused.
     let config = WebhookConfig {
         concurrency: 4,
-        timeout_secs: 5,
+        timeout_secs: 60,
         connect_timeout_secs: 1,
         ..WebhookConfig::default()
     };
