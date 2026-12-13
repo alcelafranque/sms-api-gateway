@@ -131,11 +131,14 @@ pub trait SmsModem: Send + Sync {
 4. `inbox` returns every stored message, with the reception time as the
    device reports it (naive local time). When that time cannot be parsed,
    set `received_at` to `None` and keep the raw value in
-   `unparsed_received_at`: the gateway uses it for deduplication.
+   `unparsed_received_at`: the gateway uses it for deduplication. Return
+   an error rather than a partial listing: the gateway takes such a
+   message missing from a listing as gone from the device.
    `InboxRef::locator` is yours: it must let `delete` find the right
    message even if the inbox changed since the listing. `delete` returns
-   `true` when it removed the message and `false` when the message was
-   already gone, which is not an error.
+   `true` only when it removed the message, and `false` when the message
+   was already gone, which is not an error. Return an error when the
+   outcome is unknown.
 5. `release` frees any device session (used by pause and shutdown); the
    next call must reopen it transparently.
 6. Implementations must be safe to share between tasks. The gateway

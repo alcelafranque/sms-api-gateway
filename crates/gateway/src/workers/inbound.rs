@@ -4,6 +4,12 @@
 //! Insert messages and webhook deliveries in one transaction, wake the
 //! dispatcher, then delete from the device. A later scan deduplicates entries
 //! still on the device by sender, reception time, text hash and occurrence.
+//!
+//! A message without a readable device time keeps its dedup key only while
+//! it is on the device: the key is released after a confirmed deletion, or
+//! by the first scan that no longer lists it. Any deletion with another
+//! outcome forces a full scan at the next poll, so that this happens before
+//! a new identical SMS can arrive.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -34,8 +40,13 @@ pub struct InboundPoller {
     pub webhook_wake: Arc<Notify>,
 }
 
+/// Normalized sender, device time, raw device time when unparseable, and
+/// text hash.
+type Fingerprint<'a> = (String, Option<NaiveDateTime>, &'a str, Vec<u8>);
+
 #[derive(Default)]
 pub struct PollState {
+    /// `None` forces a full scan at the next poll.
     last_full_scan: Option<Instant>,
     /// Unread count seen at the last scan, to avoid rescanning an unchanged
     /// inbox when messages are kept on the device.
@@ -64,6 +75,9 @@ impl InboundPoller {
     /// paused.
     pub async fn poll_once(&self, state: &mut PollState) -> anyhow::Result<bool> {
         let Ok(session) = self.modem.session().await else {
+            // A pause lets someone use the device web UI, which can delete
+            // messages: scan the whole inbox once it ends.
+            state.last_full_scan = None;
             return Ok(false);
         };
         self.poll(&session, state).await?;
@@ -83,47 +97,70 @@ impl InboundPoller {
         }
 
         let mut inbox = session.inbox().await?;
-        let queued_webhooks = if inbox.is_empty() {
-            sqlx::query(
-                "UPDATE messages SET inbox_removed_at = now()
-                 WHERE direction = 'inbound' AND device_received_at IS NULL
-                   AND inbox_removed_at IS NULL",
-            )
-            .execute(&self.pool)
-            .await?;
-            false
-        } else {
-            self.store(&inbox).await?
-        };
-        state.last_full_scan = Some(Instant::now());
+        let listed_at = Instant::now();
+        let queued_webhooks = self.store(&inbox).await?;
         state.unread_at_last_scan = Some(unread);
-
         if queued_webhooks {
             self.webhook_wake.notify_one();
         }
-        if self.config.delete_after_ingest {
-            // Highest index first, in case the device renumbers the
-            // remaining entries after a deletion.
-            inbox.sort_by_key(|sms| std::cmp::Reverse(sms.inbox_ref.index));
-            for sms in &inbox {
-                match session.delete(&sms.inbox_ref).await {
-                    Ok(true) if sms.received_at.is_none() => {
-                        self.record_undated_deletion(sms).await?;
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        tracing::warn!(index = sms.inbox_ref.index, error = %e, "cannot delete SMS from the device");
-                        if e.is_retryable() {
-                            break; // device unreachable: retry at the next scan
-                        }
-                    }
-                }
-            }
+        if !self.config.delete_after_ingest || inbox.is_empty() {
+            state.last_full_scan = Some(listed_at);
+            return Ok(());
+        }
+
+        // Until every deletion is confirmed, including the release of its
+        // dedup key, the next poll must scan the inbox again: this also
+        // covers an early return on a database error.
+        state.last_full_scan = None;
+        if self.delete_ingested(session, &mut inbox).await? {
+            state.last_full_scan = Some(listed_at);
         }
         Ok(())
     }
 
+    /// Deletes stored messages from the device; returns whether the device
+    /// confirmed every deletion.
+    async fn delete_ingested(
+        &self,
+        session: &ModemSession<'_>,
+        inbox: &mut [InboundSms],
+    ) -> anyhow::Result<bool> {
+        // Highest index first, in case the device renumbers the remaining
+        // entries after a deletion.
+        inbox.sort_by_key(|sms| std::cmp::Reverse(sms.inbox_ref.index));
+        let mut confirmed = true;
+        for sms in inbox.iter() {
+            match session.delete(&sms.inbox_ref).await {
+                Ok(true) => {
+                    if sms.received_at.is_none() {
+                        self.record_undated_deletion(sms).await?;
+                    }
+                }
+                Ok(false) => {
+                    tracing::debug!(
+                        index = sms.inbox_ref.index,
+                        "SMS already gone from the device"
+                    );
+                    confirmed = false;
+                }
+                Err(e) => {
+                    // Even a timeout reported as `Unavailable` may come after
+                    // the device executed the deletion.
+                    tracing::warn!(index = sms.inbox_ref.index, error = %e, "cannot delete SMS from the device");
+                    confirmed = false;
+                    if e.is_retryable() {
+                        break; // device unreachable: retry at the next scan
+                    }
+                }
+            }
+        }
+        Ok(confirmed)
+    }
+
     /// Stores new messages; returns whether webhook deliveries were queued.
+    ///
+    /// The listing must be complete: an undated occurrence it does not
+    /// contain is considered gone from the device.
     async fn store(&self, inbox: &[InboundSms]) -> anyhow::Result<bool> {
         let keyword_apps = apps::with_keywords(&self.pool).await?;
         let default_app = match &self.config.default_app {
@@ -133,22 +170,31 @@ impl InboundPoller {
             None => None,
         };
 
+        // Number identical entries, so that each one is stored.
+        let mut counts: HashMap<Fingerprint, i32> = HashMap::new();
+        let entries: Vec<_> = inbox
+            .iter()
+            .map(|sms| {
+                let from = self.policy.sender(&sms.from);
+                let body_sha256 = sha256(&sms.text);
+                let count = counts
+                    .entry((
+                        from.clone(),
+                        sms.received_at,
+                        sms.unparsed_received_at.as_str(),
+                        body_sha256.clone(),
+                    ))
+                    .or_default();
+                *count += 1;
+                (sms, from, body_sha256, *count)
+            })
+            .collect();
+
         let mut tx = self.pool.begin().await?;
+        release_unlisted_undated(&mut tx, &counts).await?;
         let mut queued = false;
-        let mut occurrences = HashMap::new();
         let scanned_at = Utc::now();
-        for sms in inbox {
-            let from = self.policy.sender(&sms.from);
-            let body_sha256 = sha256(&sms.text);
-            let occurrence = occurrences
-                .entry((
-                    from.clone(),
-                    sms.received_at,
-                    sms.unparsed_received_at.as_str(),
-                    body_sha256.clone(),
-                ))
-                .or_insert(0i32);
-            *occurrence += 1;
+        for (sms, from, body_sha256, occurrence) in entries {
             let reply_timestamp = sms
                 .received_at
                 .and_then(|at| self.timezone.from_local_datetime(&at).single())
@@ -189,7 +235,7 @@ impl InboundPoller {
             .bind(received_at.unwrap_or(scanned_at))
             .bind(routed_by)
             .bind(&sms.unparsed_received_at)
-            .bind(*occurrence)
+            .bind(occurrence)
             .fetch_optional(&mut *tx)
             .await?;
             let Some(message) = inserted else {
@@ -208,9 +254,9 @@ impl InboundPoller {
         Ok(queued)
     }
 
-    /// An undated fingerprint can be reused by a later SMS. Release one
-    /// occurrence only when the device confirms a deletion, keeping the
-    /// remaining occurrence numbers contiguous.
+    /// An undated fingerprint can be reused by a later SMS: once the device
+    /// confirmed a deletion, release its highest active occurrence, keeping
+    /// the remaining occurrence numbers contiguous.
     async fn record_undated_deletion(&self, sms: &InboundSms) -> sqlx::Result<()> {
         sqlx::query(
             "UPDATE messages SET inbox_removed_at = now() WHERE id = (
@@ -265,6 +311,45 @@ impl InboundPoller {
         }
         Ok((None, "none"))
     }
+}
+
+/// Releases the dedup key of the undated occurrences a complete listing no
+/// longer contains: per fingerprint, the active occurrences numbered above
+/// the count listed, which is zero for a fingerprint absent from it. The
+/// listed entries keep the numbers `1..=count`.
+async fn release_unlisted_undated(
+    conn: &mut PgConnection,
+    listed: &HashMap<Fingerprint<'_>, i32>,
+) -> sqlx::Result<()> {
+    let (mut peers, mut raw_times, mut hashes, mut counts) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for ((peer, received_at, raw_time, body_sha256), count) in listed {
+        if received_at.is_none() {
+            peers.push(peer.as_str());
+            raw_times.push(*raw_time);
+            hashes.push(body_sha256.as_slice());
+            counts.push(*count);
+        }
+    }
+    sqlx::query(
+        "UPDATE messages m SET inbox_removed_at = now()
+         WHERE m.direction = 'inbound' AND m.device_received_at IS NULL
+           AND m.inbox_removed_at IS NULL
+           AND m.inbox_occurrence > COALESCE((
+               SELECT listed.count
+               FROM unnest($1::text[], $2::text[], $3::bytea[], $4::int4[])
+                   AS listed (peer, raw_time, body_sha256, count)
+               WHERE listed.peer = m.peer AND listed.raw_time = m.unparsed_device_time
+                 AND listed.body_sha256 = m.body_sha256
+           ), 0)",
+    )
+    .bind(peers)
+    .bind(raw_times)
+    .bind(hashes)
+    .bind(counts)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// The app whose keyword is the first word of `text` (case-insensitive).

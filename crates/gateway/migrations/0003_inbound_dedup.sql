@@ -16,3 +16,10 @@ CREATE UNIQUE INDEX messages_inbound_dedup
     )
     WHERE direction = 'inbound'
       AND (device_received_at IS NOT NULL OR inbox_removed_at IS NULL);
+
+-- Every inbox scan releases the undated occurrences it no longer lists.
+-- They are few, unlike the inbound messages kept for months.
+CREATE INDEX messages_inbound_undated
+    ON messages (peer, unparsed_device_time, body_sha256, inbox_occurrence)
+    WHERE direction = 'inbound' AND device_received_at IS NULL
+      AND inbox_removed_at IS NULL;

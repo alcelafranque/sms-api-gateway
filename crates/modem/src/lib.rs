@@ -105,7 +105,9 @@ pub trait SmsModem: Send + Sync {
     /// Cheap check of the number of unread inbound messages.
     async fn unread_count(&self) -> Result<u32>;
 
-    /// Reads every message currently stored in the inbox.
+    /// Reads every message currently stored in the inbox. A listing that
+    /// may be incomplete is an error: the gateway takes an undated message
+    /// missing from it as gone from the device.
     async fn inbox(&self) -> Result<Vec<InboundSms>>;
 
     /// Removes a message from the device inbox. Returns whether the device

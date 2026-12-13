@@ -229,24 +229,32 @@ The inbound poller runs every `inbound.poll_interval_secs`:
    there are unread messages, or if `inbound.full_scan_interval_secs` has
    elapsed since the last scan (a safety net for messages already marked as
    read on the device, for instance through the web UI). The first poll
-   after start-up always scans. With `delete_after_ingest = false`, an
+   after start-up, after a [pause](#pause), or after a deletion the device
+   did not confirm always scans. With `delete_after_ingest = false`, an
    unchanged unread count does not trigger a new scan.
 2. **List.** Read every inbox page. The NE200 reassembles long
    (concatenated) SMS itself, so each entry is a whole message.
-3. **Dedup and store.** Group entries by normalized sender, reported
-   reception time and text hash. Number the occurrences within each
-   group so multiple identical entries in one scan are all stored.
-   The gateway inserts the messages and their `message.received` webhook
-   deliveries in one transaction. Device indexes can be reused after
-   deletion.
+3. **Dedup and store.** In one transaction, insert each message with
+   `ON CONFLICT DO NOTHING` on the dedup key: the sender as normalized by
+   the gateway, the reception time reported by the device, the SHA-256 of
+   the text, and an occurrence number. Identical entries of one scan are
+   numbered 1, 2, … so that each of them is stored. Device inbox indexes
+   are reused after deletion, so they cannot serve as a key. The
+   `message.received` webhook deliveries are inserted in the same
+   transaction, which also releases the keys of
+   [undated messages](#messages-without-a-readable-time) no longer listed.
 4. **Wake** the webhook dispatcher after the transaction commits.
 5. **Delete from the device** (when `inbound.delete_after_ingest` is true,
    the default), highest index first. The TP-Link driver locates the
    message again, selects its page and rereads the page to confirm its
    index, sender, text and raw reception time. It uses the stack from
-   that final read. The firmware uses separate read and delete requests,
-   so an inbox change in between can still affect deletion. A device
-   connection failure stops the loop until the next scan.
+   that final read. Confirmation and deletion are separate device
+   requests, so an inbox change in between can still make the deletion
+   hit another entry. A deletion is confirmed when the backend reports
+   that it removed the message; any other outcome (message already gone,
+   error, timeout, even one reported as unavailable) makes the next poll
+   scan the inbox. A device connection failure stops the loop until the
+   next scan.
 
 A message left on the device after a crash is matched by its dedup key
 when the next scan reads it again.
@@ -255,11 +263,44 @@ The device reports a naive local time (`YYYY-MM-DD HH:MM:SS`). The gateway
 keeps it as `device_received_at` (part of the dedup key) and converts it to
 UTC with `modem.timezone` for `received_at`. During the autumn DST overlap
 the earliest instant is chosen; a time inside the spring gap is shifted by
-one hour. When the time cannot be parsed, `received_at` is the UTC
-ingestion time. Deduplication uses the raw value the device reported and
-keeps that fingerprint active until a confirmed deletion or a verified
-empty inbox. If an undated entry is replaced outside the gateway by an
-identical one between scans, the inbox provides no way to tell them apart.
+one hour.
+
+### Messages without a readable time
+
+When the reception time cannot be parsed, `device_received_at` is `NULL`,
+`received_at` is the UTC ingestion time, and the dedup key uses the raw
+value the device reported (`unparsed_device_time`) instead: sender, raw
+value and text hash form the fingerprint of the message. The raw value
+does not tell a later identical SMS from a stored one (it may well be
+empty for every message), so such a key is only held while its message is
+in the device inbox. It is released (`inbox_removed_at`):
+
+- at once when the device confirms a deletion: the highest occurrence of
+  the fingerprint;
+- by every scan: per fingerprint, the occurrences numbered above the count
+  the scan lists, which is all of them for a fingerprint it no longer
+  lists. This covers deletions whose outcome was not confirmed (timeout,
+  lost reply, crash or database error right after the deletion), messages
+  deleted through the web UI, and `delete_after_ingest = false`.
+
+This relies on the inbox listing being complete. The TP-Link driver fails
+a listing when the device reports no inbox size, or no readable entry for
+a non-empty inbox; it only logs a listing whose length differs from the
+reported size. The limits:
+
+- If such a message leaves the inbox and an identical one arrives before
+  a scan has seen the inbox without it, the new message is taken for the
+  stored one: it is not stored, no webhook is sent, and it is deleted
+  from the device like the others.
+  After an unconfirmed deletion, the window is one poll interval; after a
+  deletion in the web UI, it lasts until the end of the pause (or the next
+  scan, without a pause).
+- If the device deleted another entry than the one it confirmed (see step
+  5), or if a scan missed an entry, that message is stored again at the
+  next scan.
+
+Messages with a readable time keep their dedup key for as long as the row
+exists.
 
 Senders are normalized to E.164 when they parse as phone numbers
 (national numbers use `validation.default_region`). Alphanumeric senders and
@@ -328,7 +369,8 @@ still reports ready. Inbound SMS accumulate in the device inbox, so keep
 pauses short. The pause is stored in `gateway_settings` (key
 `modem_pause`) and survives restarts. `?duration_secs=N` makes it expire on
 its own; otherwise `POST /v1/modem/resume` ends it. The next device call
-logs in again.
+logs in again, and the first inbox poll scans the whole inbox, since
+messages may have been deleted through the web UI.
 
 ## Retention
 
@@ -382,15 +424,17 @@ Outbound and inbound SMS in one table.
 | `attempts`, `last_error`, `next_attempt_at` | Outbound retry state. |
 | `send_attempted_at` | Outbound: when the worker claimed the latest attempt. |
 | `device_received_at`, `received_at` | Inbound: naive device time when available, and its UTC conversion or the UTC ingestion time. |
-| `unparsed_device_time`, `inbox_occurrence`, `inbox_removed_at` | Inbound deduplication: raw unparseable time, occurrence within a fingerprint, and when a missing-time occurrence was retired. |
+| `unparsed_device_time`, `inbox_occurrence`, `inbox_removed_at` | Inbound deduplication: raw device time when it cannot be parsed (empty otherwise), occurrence number among identical entries of a scan, and when the dedup key of a message without a readable time was released. |
 | `routed_by` | Inbound: `keyword`, `reply`, `default` or `none`. |
 | `sent_at` | Outbound: when the device sent or accepted the message. |
 | `body_purged_at` | Set by the retention job. |
 
 Notable indexes: the idempotency key (unique, per app), the inbound dedup
-key (unique, inbound only), the outbound queue (partial, `queued`), stale
-sends (partial, `sending`), per-app listing `(app_id, created_at, id)`, and
-reply correlation by peer and attempt time on outbound rows.
+key (unique, inbound only, excluding released keys), inbound messages
+without a readable time whose key is held (partial), the outbound queue
+(partial, `queued`), stale sends (partial, `sending`), per-app listing
+`(app_id, created_at, id)`, and reply correlation by peer and attempt time
+on outbound rows.
 
 ### `webhook_deliveries` and `webhook_attempts`
 
