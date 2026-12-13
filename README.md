@@ -183,7 +183,8 @@ cargo run -p tplink-ex --example probe -- inbox
 cargo run -p tplink-ex --example probe -- send +33600000000 'Test from probe'
 ```
 
-Other commands: `read <index>`, `delete <index>`, and
+Other commands: `read <index>`, `delete <index>`, `save-sent [on|off]`
+(the device setting keeping a copy of sent SMS), and
 `raw <op> <oid> [attrs]` for any protocol act. What is known about the
 protocol is written up in [docs/ne200-protocol.md](docs/ne200-protocol.md).
 

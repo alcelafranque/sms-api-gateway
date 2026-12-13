@@ -4,7 +4,8 @@
 //! NE200-Outdoor v1 firmware: send result in
 //! `DEV2_LTE_SMS_SENDNEWMSG.sendResult`, `smsSendResult` refused on
 //! `DEV2_LTE_NET_STATUS`, and headerless replies to logins sealed with the
-//! wrong variant in CBC mode.
+//! wrong variant in CBC mode. Its `DEV2_LTE_SMS_CFG.saveSentMsg` setting
+//! (root stack, `"0"` / `"1"`) is not verified on hardware yet.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -102,6 +103,10 @@ struct Device {
     no_send_result: bool,
     /// Sent messages: recipient and `textContent` as received on the wire.
     sent: Vec<(String, String)>,
+    /// `DEV2_LTE_SMS_CFG.saveSentMsg`; `None` on a firmware without it.
+    save_sent: Option<String>,
+    /// Refuse writes to `DEV2_LTE_SMS_CFG`.
+    sms_cfg_read_only: bool,
     /// `/js/tpEncrypt.js`, when served.
     encrypt_js: Option<&'static str>,
     /// Requests to `/cgi_gdpr` carrying a login signature.
@@ -552,6 +557,17 @@ fn execute(dev: &mut Device, op: &str, oid: &str, data: &Value) -> String {
             }
             None => r#"{"success":false,"errorcode":9203}"#.into(),
         },
+        ("go", "DEV2_LTE_SMS_CFG") => match &dev.save_sent {
+            Some(save) => wrap(json!({"saveSentMsg": save, "stack": "0,0,0,0,0,0"})),
+            None => UNSUPPORTED.into(),
+        },
+        ("so", "DEV2_LTE_SMS_CFG") => match data["saveSentMsg"].as_str() {
+            Some(save @ ("0" | "1")) if dev.save_sent.is_some() && !dev.sms_cfg_read_only => {
+                dev.save_sent = Some(save.to_owned());
+                ok
+            }
+            _ => UNSUPPORTED.into(),
+        },
         ("so", "DEV2_LTE_SMS_SENDNEWMSG") => {
             let to = data["to"].as_str().unwrap().to_owned();
             dev.sent
@@ -621,6 +637,24 @@ fn client(url: &str, password: &str) -> Client {
     cfg.send_result_timeout = Duration::from_secs(2);
     cfg.send_result_interval = Duration::from_millis(100);
     Client::new(cfg).unwrap()
+}
+
+/// A client keeping the device from saving sent SMS, as the gateway does.
+fn client_without_saved_sent(url: &str) -> Client {
+    let mut cfg = client(url, PASSWORD).config().clone();
+    cfg.save_sent_messages = Some(false);
+    Client::new(cfg).unwrap()
+}
+
+/// `saveSentMsg`, and the number of reads and writes of `DEV2_LTE_SMS_CFG`.
+fn sms_cfg(dev: &Shared) -> (Option<String>, usize, usize) {
+    let d = dev.lock().unwrap();
+    let count = |act: &str| d.acts.iter().filter(|a| *a == act).count();
+    (
+        d.save_sent.clone(),
+        count("go DEV2_LTE_SMS_CFG"),
+        count("so DEV2_LTE_SMS_CFG"),
+    )
 }
 
 #[tokio::test]
@@ -979,4 +1013,99 @@ async fn only_the_listed_message_is_deleted_at_its_current_stack() {
     let mut left: Vec<u32> = dev.lock().unwrap().inbox.iter().map(|m| m.index).collect();
     left.sort();
     assert_eq!(left, [1, 2, 4, 5, 6, 7, 8, 9, 10]);
+}
+
+#[tokio::test]
+async fn saving_of_sent_messages_is_turned_off_once_per_session() {
+    let mut d = device(SessionMode::Gcm, 2);
+    d.save_sent = Some("1".into());
+    let (url, dev) = spawn(d).await;
+    let mut c = client_without_saved_sent(&url);
+    // Sends never check the setting, so that it cannot affect their outcome.
+    let report = c.send_sms("+33612345678", "hi").await.unwrap();
+    assert_eq!(report.status, SendStatus::Sent);
+    assert_eq!(sms_cfg(&dev), (Some("1".into()), 0, 0));
+    // The first status read of the session reads the setting, turns it off
+    // and reads it again to confirm.
+    let before = dev.lock().unwrap().acts.len();
+    assert_eq!(c.unread_count().await.unwrap(), 2);
+    assert_eq!(
+        acts_since(&dev, before),
+        [
+            "go DEV2_LTE_NET_STATUS",
+            "go DEV2_LTE_SMS_CFG",
+            "so DEV2_LTE_SMS_CFG",
+            "go DEV2_LTE_SMS_CFG"
+        ]
+    );
+    assert_eq!(sms_cfg(&dev), (Some("0".into()), 2, 1));
+    c.lte_status().await.unwrap();
+    c.unread_count().await.unwrap();
+    assert_eq!(sms_cfg(&dev), (Some("0".into()), 2, 1));
+    // Someone turns it back on in the web UI, which takes the session over.
+    {
+        let mut d = dev.lock().unwrap();
+        d.save_sent = Some("1".into());
+        d.fail_on = Some(("go", "DEV2_LTE_NET_STATUS", Failure::Replaced));
+    }
+    assert_eq!(c.unread_count().await.unwrap(), 2);
+    assert_eq!(dev.lock().unwrap().logins_ok, 2);
+    assert_eq!(sms_cfg(&dev), (Some("0".into()), 4, 2));
+}
+
+#[tokio::test]
+async fn saving_already_off_costs_one_read_per_session() {
+    let mut d = device(SessionMode::Gcm, 0);
+    d.save_sent = Some("0".into());
+    let (url, dev) = spawn(d).await;
+    let mut c = client_without_saved_sent(&url);
+    c.unread_count().await.unwrap();
+    c.lte_status().await.unwrap();
+    c.unread_count().await.unwrap();
+    assert_eq!(sms_cfg(&dev), (Some("0".into()), 1, 0));
+    // A new session (after a pause, for instance) checks it again.
+    c.logout().await.unwrap();
+    c.lte_status().await.unwrap();
+    assert_eq!(sms_cfg(&dev), (Some("0".into()), 2, 0));
+}
+
+#[tokio::test]
+async fn unsupported_or_refused_setting_never_fails_regular_operations() {
+    // Firmware without the setting: the read is refused (9003).
+    let (url, dev) = spawn(device(SessionMode::Gcm, 1)).await;
+    let mut c = client_without_saved_sent(&url);
+    assert_eq!(c.unread_count().await.unwrap(), 1);
+    assert_eq!(c.unread_count().await.unwrap(), 1);
+    assert_eq!(c.inbox().await.unwrap().len(), 1);
+    assert_eq!(c.save_sent_messages().await.unwrap(), None);
+    // Once by the check, once by the explicit read.
+    assert_eq!(sms_cfg(&dev), (None, 2, 0));
+
+    // The device refuses the change: tried once per session.
+    let mut d = device(SessionMode::Gcm, 1);
+    d.save_sent = Some("1".into());
+    d.sms_cfg_read_only = true;
+    let (url, dev) = spawn(d).await;
+    let mut c = client_without_saved_sent(&url);
+    c.lte_status().await.unwrap();
+    assert_eq!(c.unread_count().await.unwrap(), 1);
+    assert_eq!(c.inbox().await.unwrap().len(), 1);
+    assert_eq!(sms_cfg(&dev), (Some("1".into()), 1, 1));
+    let err = c.set_save_sent_messages(false).await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Refused, "{err:?}");
+}
+
+#[tokio::test]
+async fn session_lost_during_the_setting_check_does_not_fail_the_read() {
+    let mut d = device(SessionMode::Gcm, 1);
+    d.save_sent = Some("1".into());
+    d.fail_on = Some(("go", "DEV2_LTE_SMS_CFG", Failure::Replaced));
+    let (url, dev) = spawn(d).await;
+    let mut c = client_without_saved_sent(&url);
+    assert_eq!(c.unread_count().await.unwrap(), 1);
+    assert!(!c.is_logged_in());
+    // The next call logs in again and applies the setting on the new session.
+    assert_eq!(c.unread_count().await.unwrap(), 1);
+    assert_eq!(dev.lock().unwrap().logins_ok, 2);
+    assert_eq!(sms_cfg(&dev), (Some("0".into()), 3, 1));
 }

@@ -63,6 +63,13 @@ variant = "auto"
 timeout_secs = 30
 # Accept a self-signed certificate when url is https.
 accept_invalid_certs = false
+# Leave the device's "save sent messages" setting untouched (true, or
+# SMS_GATEWAY__MODEM__TPLINK__KEEP_SENT_MESSAGES=true). By default the
+# gateway turns it off at the start of each device session: the device
+# would keep a copy of every sent SMS, and nothing empties its sent box.
+# Messages already in the sent box are not deleted: delete them once from
+# the web UI, with the gateway paused.
+keep_sent_messages = false
 
 [outbound]
 # Minimum delay between two sends (operators dislike bursts).

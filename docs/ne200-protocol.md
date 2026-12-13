@@ -22,6 +22,7 @@ differ on other models and change with firmware updates.
 - [Sending an SMS](#sending-an-sms)
 - [Reading the inbox](#reading-the-inbox)
 - [Status objects](#status-objects)
+- [SMS settings](#sms-settings)
 - [Other objects](#other-objects)
 - [Open questions](#open-questions)
 - [Exploring with `probe`](#exploring-with-probe)
@@ -383,15 +384,58 @@ the active cell. Values are strings, sometimes with decimals (`"12.0000"`);
 `268435455` stands for "not available". RSRP is in dBm and RSRQ in dB; the
 SNR unit is not confirmed (the values look like tenths of dB).
 
+## SMS settings
+
+> **Not verified on hardware yet.** The object and its attribute were seen
+> in the web UI; the stack and the values below are assumptions based on
+> the other SMS objects. The `probe` commands below check them; reports
+> are welcome.
+
+`DEV2_LTE_SMS_CFG` holds the SMS settings of the web UI. Its `saveSentMsg`
+attribute tells whether the device keeps a copy of every SMS it sends in
+its sent box (`DEV2_LTE_SMS_SENDMSGBOX`). Nothing empties that box, so a
+client that sends many messages, and keeps its own record of them, is
+better off turning the setting off.
+
+| Action | Act |
+|---|---|
+| Read | `go DEV2_LTE_SMS_CFG` with the attribute `saveSentMsg` |
+| Turn off | `so DEV2_LTE_SMS_CFG` with `saveSentMsg: "0"` (`"1"` turns it on) |
+
+```json
+{"data":{"stack":"0,0,0,0,0,0","pstack":"0,0,0,0,0,0","saveSentMsg":"0"},"operation":"so","oid":"DEV2_LTE_SMS_CFG"}
+```
+
+The driver sends both acts on the root stack, like for the other SMS
+objects. It writes `"0"` or `"1"`, also accepts `"false"` or `"true"` when
+reading, and treats a refused act, a missing attribute or any other value
+as "not supported". Turning the setting off does not delete the messages
+already in the sent box.
+
+To check this on a device (with the gateway paused; `probe` is described
+[below](#exploring-with-probe)):
+
+```sh
+probe raw go DEV2_LTE_SMS_CFG                 # every attribute; includes the SMSC number, keep it private
+probe raw go DEV2_LTE_SMS_CFG saveSentMsg     # expected: "saveSentMsg": "1" or "0"
+probe raw so DEV2_LTE_SMS_CFG saveSentMsg=0   # expected: no error
+probe save-sent                               # expected: "save sent SMS  off"
+```
+
+Then the option should show as off in the SMS settings of the web UI, and
+a message sent with `probe send` should not show up in its sent box. If
+the device refuses the acts (errorcode `9003`), try the LTE instance:
+`probe raw go DEV2_LTE_SMS_CFG --stack 1,0,0,0,0,0 saveSentMsg`.
+
 ## Other objects
 
 Seen in the web UI but not used by the driver:
 
 - `DEV2_LTE_SMS_*` boxes besides the inbox: `SENDMSGBOX` / `SENDMSGENTRY`
-  (sent messages, presumably paged like the inbox; not verified),
-  `DRAFTMSGBOX`, `UNREADMSGBOX`.
-- `DEV2_LTE_SMS_CFG`: SMS settings, including `messageCenter` (SMSC number)
-  and `saveSentMsg`.
+  (sent messages, presumably paged like the inbox; not verified; the box
+  keeps growing while `saveSentMsg` is on), `DRAFTMSGBOX`, `UNREADMSGBOX`.
+- `DEV2_LTE_SMS_CFG` settings other than [`saveSentMsg`](#sms-settings),
+  including `messageCenter` (SMSC number).
 - An `INCLUDE_SMS_RECEIPT` feature flag, which suggests delivery-report
   support.
 
@@ -400,12 +444,15 @@ Seen in the web UI but not used by the driver:
 - Idle timeout of a session.
 - Whether `sendResult` can still show the previous result right after the
   `so`, and whether a busy modem goes through `3` before reporting `2`.
-- Capacity of the inbox (new SMS are lost once it is full).
+- Capacity of the inbox (new SMS are lost once it is full), and of the
+  sent box.
 - Whether a page listing reflects deletions and new SMS without a page 0
   reload, which would save one request per deletion, and whether the
   stacks of a page stay valid after a deletion on it. The driver reloads
   the box and reads the page again before each deletion, and never reuses
   a stack.
+- Stack and values of `DEV2_LTE_SMS_CFG.saveSentMsg` (see
+  [SMS settings](#sms-settings)).
 - Delivery reports (`INCLUDE_SMS_RECEIPT`).
 - The SNR unit.
 - Messages longer than 5 parts, which the web UI does not allow.
@@ -426,6 +473,8 @@ probe login                          # detects and prints the cipher variant
 probe status -v                      # radio status, raw objects, send-result candidates
 probe inbox -v                       # inbox with page and stack of each entry
 probe send +33600000000 'Test'       # send and print the sendResult sequence
+probe save-sent                      # whether the device keeps sent SMS (saveSentMsg)
+probe save-sent off                  # turn it off, then read it back
 probe raw go DEV2_LTE_SMS_SENDNEWMSG sendResult
 probe raw go DEV2_LTE_NET_STATUS --stack 1,0,0,0,0,0 smsUnreadCount sigLevel
 ```
