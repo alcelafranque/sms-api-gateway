@@ -422,7 +422,7 @@ Request:
 ```http
 POST /hooks/sms HTTP/1.1
 Content-Type: application/json
-User-Agent: sms-gateway/0.1.0
+User-Agent: sms-gateway/0.2.0
 X-Webhook-Id: 019a8c5e-8c01-7b55-8d2e-61a7f4b39c02
 X-Event-Type: message.sent
 X-Timestamp: 1795269795
