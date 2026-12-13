@@ -16,7 +16,9 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tplink_ex::crypto::{SessionCipher, SessionMode, credentials_hash};
-use tplink_ex::{Client, ClientConfig, Error, ErrorKind, LoginError, SendStatus, Variant};
+use tplink_ex::{
+    Client, ClientConfig, Error, ErrorKind, InboxEntry, LoginError, SendStatus, Variant,
+};
 
 /// Firmware error code for an unknown object or attribute.
 const UNSUPPORTED: &str = r#"{"success":false,"errorcode":9003}"#;
@@ -44,6 +46,9 @@ enum Failure {
     /// Another client logged in just before this act: the session is gone and
     /// the connection is closed without any reply.
     Replaced,
+    /// Answer a body larger than any legitimate reply, without executing the
+    /// act.
+    Oversized,
 }
 
 #[derive(Clone)]
@@ -69,6 +74,14 @@ struct Device {
     /// Whether `totalNumber` is filled: only after a `PageNumber=0`
     /// selection, on the current session.
     box_loaded: bool,
+    /// `totalNumber` reported instead of the inbox size, once loaded.
+    reported_total: Option<u32>,
+    /// Inbox as of the last `PageNumber=0` selection.
+    loaded_inbox: Vec<Sms>,
+    /// Page listings show `loaded_inbox` while entry acts address the
+    /// current inbox: the worst case for a stale page view, not observed on
+    /// the NE200.
+    stale_view: bool,
     page: u32,
     page_read_since_selection: bool,
     deletes_after_page_read: u32,
@@ -100,6 +113,9 @@ struct Device {
     logins_ok: u32,
     /// One-shot failure injected on the first act matching (op, oid).
     fail_on: Option<(&'static str, &'static str, Failure)>,
+    /// Every act received on a valid session, as `"<op> <oid>"`, followed
+    /// by ` PageNumber=<n>` for a page selection.
+    acts: Vec<String>,
 }
 
 type Shared = Arc<Mutex<Device>>;
@@ -220,8 +236,9 @@ async fn serve(mut stream: TcpStream, state: Shared) {
         body: String::from_utf8(body).unwrap(),
     };
     let resp = handle(&mut state.lock().unwrap(), &req);
+    // The client may hang up first, for instance on an oversized reply.
     if resp.bare {
-        stream.write_all(resp.body.as_bytes()).await.unwrap();
+        let _ = stream.write_all(resp.body.as_bytes()).await;
         let _ = stream.shutdown().await;
         return;
     }
@@ -235,7 +252,7 @@ async fn serve(mut stream: TcpStream, state: Shared) {
     }
     out.push_str("\r\n");
     out.push_str(&resp.body);
-    stream.write_all(out.as_bytes()).await.unwrap();
+    let _ = stream.write_all(out.as_bytes()).await;
     let _ = stream.shutdown().await;
 }
 
@@ -383,16 +400,23 @@ fn gdpr(dev: &mut Device, req: &Request, cookie_ok: bool) -> Response {
         act["operation"].as_str().unwrap(),
         act["oid"].as_str().unwrap(),
     );
+    dev.acts.push(match act["data"].get("PageNumber") {
+        Some(page) => format!("{op} {oid} PageNumber={}", page.as_str().unwrap()),
+        None => format!("{op} {oid}"),
+    });
     if let Some((_, _, failure)) = dev
         .fail_on
         .filter(|(fop, foid, _)| *fop == op && *foid == oid)
     {
         dev.fail_on = None;
-        dev.session = None;
+        if failure != Failure::Oversized {
+            dev.session = None;
+        }
         return match failure {
             Failure::Forbidden => Response::status(403),
             Failure::Garbage => garbage(),
             Failure::Replaced => Response::closed(),
+            Failure::Oversized => Response::ok("A".repeat(5 << 20)),
         };
     }
     let reply = execute(dev, op, oid, &act["data"]);
@@ -454,7 +478,11 @@ fn execute(dev: &mut Device, op: &str, oid: &str, data: &Value) -> String {
             wrap(obj)
         }
         ("go", "DEV2_LTE_SMS_RECVMSGBOX") => {
-            let total = if dev.box_loaded { dev.inbox.len() } else { 0 };
+            let total = match dev.reported_total {
+                _ if !dev.box_loaded => 0,
+                Some(total) => total as usize,
+                None => dev.inbox.len(),
+            };
             wrap(json!({
                 "amountPerPage": "0",
                 "pageNumber": dev.page.to_string(),
@@ -467,14 +495,22 @@ fn execute(dev: &mut Device, op: &str, oid: &str, data: &Value) -> String {
             // Any other spelling (e.g. `pageNumber`) is silently ignored.
             if let Some(page) = data.get("PageNumber") {
                 dev.page = page.as_str().unwrap().parse().unwrap();
-                dev.box_loaded |= dev.page == 0;
+                if dev.page == 0 {
+                    dev.box_loaded = true;
+                    dev.loaded_inbox = dev.inbox.clone();
+                }
                 dev.page_read_since_selection = false;
             }
             ok
         }
         ("gl", "DEV2_LTE_SMS_RECVMSGENTRY") => {
             dev.page_read_since_selection = true;
-            let entries: Vec<String> = page_entries(dev)
+            let listed = if dev.stale_view {
+                &dev.loaded_inbox
+            } else {
+                &dev.inbox
+            };
+            let entries: Vec<String> = page_entries(listed, dev.page)
                 .into_iter()
                 .enumerate()
                 .map(|(pos, m)| {
@@ -527,11 +563,11 @@ fn execute(dev: &mut Device, op: &str, oid: &str, data: &Value) -> String {
     }
 }
 
-/// Entries of the selected page, newest (highest index) first.
-fn page_entries(dev: &Device) -> Vec<Sms> {
-    let mut sorted = dev.inbox.clone();
+/// Entries of a page of `inbox`, newest (highest index) first.
+fn page_entries(inbox: &[Sms], page: u32) -> Vec<Sms> {
+    let mut sorted = inbox.to_vec();
     sorted.sort_by_key(|m| std::cmp::Reverse(m.index));
-    let start = ((dev.page.max(1) - 1) * 8) as usize;
+    let start = ((page.max(1) - 1) * 8) as usize;
     sorted.into_iter().skip(start).take(8).collect()
 }
 
@@ -540,7 +576,9 @@ fn page_entries(dev: &Device) -> Vec<Sms> {
 fn entry_at(dev: &Device, data: &Value) -> Option<u32> {
     let stack = data["stack"].as_str().unwrap();
     let pos: usize = stack.split(',').next().unwrap().parse().unwrap();
-    page_entries(dev).get(pos.checked_sub(1)?).map(|m| m.index)
+    page_entries(&dev.inbox, dev.page)
+        .get(pos.checked_sub(1)?)
+        .map(|m| m.index)
 }
 
 fn inbox(messages: &[(u32, &str)]) -> Vec<Sms> {
@@ -683,6 +721,29 @@ async fn inbox_is_loaded_before_listing_and_marked_read_in_place() {
         .map(|m| m.index)
         .collect();
     assert_eq!(unread, [4, 8]);
+}
+
+#[tokio::test]
+async fn inbox_listing_is_bounded_whatever_the_reported_total() {
+    let mut d = device(SessionMode::Gcm, 3);
+    // The "not available" filler of the firmware.
+    d.reported_total = Some(268_435_455);
+    let (url, dev) = spawn(d).await;
+    let mut c = client(&url, PASSWORD);
+    assert_eq!(c.inbox().await.unwrap().len(), 3);
+    // Box reload and size, then 64 pages of selection and listing.
+    assert_eq!(dev.lock().unwrap().acts.len(), 2 + 2 * 64);
+}
+
+#[tokio::test]
+async fn oversized_reply_is_refused() {
+    let mut d = device(SessionMode::Gcm, 0);
+    d.fail_on = Some(("go", "DEV2_LTE_NET_STATUS", Failure::Oversized));
+    let (url, _) = spawn(d).await;
+    let mut c = client(&url, PASSWORD);
+    let err = c.unread_count().await.unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Protocol, "{err:?}");
+    assert_eq!(c.unread_count().await.unwrap(), 0);
 }
 
 #[tokio::test]
@@ -833,22 +894,89 @@ async fn send_on_a_replaced_session_is_unknown_and_never_resent() {
     assert!(d.sent.is_empty());
 }
 
-#[tokio::test]
-async fn resolved_delete_targets_the_selected_message_and_logout_ends_the_session() {
-    let (url, dev) = spawn(device(SessionMode::Gcm, 10)).await;
-    let mut c = client(&url, PASSWORD);
-    let deleted = c
-        .delete_sms_resolved(|entries| entries.iter().position(|e| e.index == 2))
+/// Deletes a listed entry from the page where the listing saw it.
+async fn delete_listed(c: &mut Client, entry: &InboxEntry) -> Option<InboxEntry> {
+    c.delete_sms_on_page(entry.location.page, |e| e.same_entry(entry))
         .await
         .unwrap()
-        .unwrap();
-    assert_eq!((deleted.index, deleted.location.page), (2, 2));
-    assert_eq!(dev.lock().unwrap().deletes_after_page_read, 1);
-    assert_eq!(c.delete_sms_resolved(|_| None).await.unwrap(), None);
-    let left: Vec<u32> = dev.lock().unwrap().inbox.iter().map(|m| m.index).collect();
-    assert_eq!(left, vec![1, 3, 4, 5, 6, 7, 8, 9, 10]);
+}
+
+/// Acts received since the `from`-th one.
+fn acts_since(dev: &Shared, from: usize) -> Vec<String> {
+    dev.lock().unwrap().acts[from..].to_vec()
+}
+
+#[tokio::test]
+async fn listed_entries_are_deleted_backwards_in_four_requests_each() {
+    let (url, dev) = spawn(device(SessionMode::Gcm, 20)).await;
+    let mut c = client(&url, PASSWORD);
+    let listed = c.inbox().await.unwrap();
+    assert_eq!(listed.last().unwrap().location.page, 3);
+    for entry in listed.iter().rev() {
+        let before = dev.lock().unwrap().acts.len();
+        let deleted = delete_listed(&mut c, entry).await.unwrap();
+        assert_eq!(deleted.index, entry.index);
+        assert_eq!(
+            acts_since(&dev, before),
+            [
+                "so DEV2_LTE_SMS_RECVMSGBOX PageNumber=0".to_owned(),
+                format!(
+                    "so DEV2_LTE_SMS_RECVMSGBOX PageNumber={}",
+                    entry.location.page
+                ),
+                "gl DEV2_LTE_SMS_RECVMSGENTRY".to_owned(),
+                "do DEV2_LTE_SMS_RECVMSGENTRY".to_owned(),
+            ]
+        );
+    }
+    {
+        let d = dev.lock().unwrap();
+        assert!(d.inbox.is_empty());
+        // Each deletion used the stack of the page read just before it.
+        assert_eq!((d.deletes_after_page_read, d.logins_ok), (20, 1));
+    }
 
     c.logout().await.unwrap();
     assert!(!c.is_logged_in());
     assert!(dev.lock().unwrap().session.is_none());
+}
+
+#[tokio::test]
+async fn only_the_listed_message_is_deleted_at_its_current_stack() {
+    // Even if page listings lagged behind the inbox until the next reload.
+    let mut d = device(SessionMode::Gcm, 9);
+    d.stale_view = true;
+    let (url, dev) = spawn(d).await;
+    let mut c = client(&url, PASSWORD);
+    let listed = c.inbox().await.unwrap();
+    let at = |index: u32| listed.iter().find(|e| e.index == index).unwrap();
+
+    // Index 1 (page 2) now holds another message: nothing is deleted.
+    {
+        let mut d = dev.lock().unwrap();
+        d.inbox.retain(|m| m.index != 1);
+        d.inbox.extend(inbox(&[(1, "reused index")]));
+    }
+    let before = dev.lock().unwrap().acts.len();
+    assert_eq!(delete_listed(&mut c, at(1)).await, None);
+    assert_eq!(
+        acts_since(&dev, before),
+        [
+            "so DEV2_LTE_SMS_RECVMSGBOX PageNumber=0",
+            "so DEV2_LTE_SMS_RECVMSGBOX PageNumber=2",
+            "gl DEV2_LTE_SMS_RECVMSGENTRY"
+        ]
+    );
+
+    // A new message moves every entry one place down: index 2 leaves page
+    // 1, index 3 takes its stack there.
+    assert_eq!(at(3).location.stack, "7,0,0,0,0,0");
+    dev.lock().unwrap().inbox.extend(inbox(&[(10, "newer")]));
+    assert_eq!(delete_listed(&mut c, at(2)).await, None);
+    let deleted = delete_listed(&mut c, at(3)).await.unwrap();
+    assert_eq!(deleted.location.stack, "8,0,0,0,0,0");
+
+    let mut left: Vec<u32> = dev.lock().unwrap().inbox.iter().map(|m| m.index).collect();
+    left.sort();
+    assert_eq!(left, [1, 2, 4, 5, 6, 7, 8, 9, 10]);
 }

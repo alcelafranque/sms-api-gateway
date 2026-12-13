@@ -27,6 +27,10 @@ const QUIRK_DELAY: Duration = Duration::from_millis(100);
 const PROBE_DELAY: Duration = Duration::from_millis(500);
 /// Endpoint of every encrypted request.
 const GDPR_PATH: &str = "/cgi_gdpr?9";
+/// Upper bound on a reply body. Legitimate replies are far smaller: an act
+/// reply takes a few kilobytes, an inbox page of 8 long messages less than
+/// 100 KB.
+const MAX_REPLY_BYTES: usize = 4 << 20;
 
 /// Encryption scheme of the `/cgi_gdpr` API.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -369,7 +373,7 @@ impl Client {
         if !resp.status().is_success() {
             return None;
         }
-        let js = resp.text().await.ok()?;
+        let js = read_body(resp).await.ok()?;
         if js.contains("OAEP") || js.contains("Oaep") {
             Some(Variant::GcmOaep)
         } else if js.contains("GCM") || js.contains("gcm") {
@@ -471,7 +475,7 @@ impl Client {
                 // another variant with a bare chunked body and no status line,
                 // or by closing the connection. The device could not decrypt
                 // the credentials, so trying the next variant is safe.
-                Err(e) if !e.is_connect() && !e.is_timeout() => {
+                Err(Transport::Http(e)) if !e.is_connect() && !e.is_timeout() => {
                     return Ok(Attempt::Mismatch(format!("malformed login reply: {e}")));
                 }
                 Err(e) => return Err(login_transport(e)),
@@ -526,11 +530,13 @@ impl Client {
     }
 }
 
-fn login_transport(e: reqwest::Error) -> Error {
-    if e.is_connect() {
-        Error::Unreachable(e)
-    } else {
-        LoginError::Transport(e).into()
+fn login_transport(e: Transport) -> Error {
+    match e {
+        Transport::Http(e) if e.is_connect() => Error::Unreachable(e),
+        Transport::Http(e) => LoginError::Transport(e).into(),
+        Transport::TooLarge => {
+            Error::Protocol(format!("login reply larger than {MAX_REPLY_BYTES} bytes"))
+        }
     }
 }
 
@@ -597,9 +603,18 @@ impl Session {
         let (status, text) =
             match send_with_quirks(|| self.post(&url, body.clone()), attempts).await {
                 Ok(r) => r,
-                Err(e) if e.is_connect() => return Err(Error::Unreachable(e)),
-                Err(e) if e.is_builder() => return Err(Error::InvalidInput(e.to_string())),
-                Err(e) => {
+                Err(Transport::TooLarge) => {
+                    return Err(Error::Protocol(format!(
+                        "reply to {} {} larger than {MAX_REPLY_BYTES} bytes",
+                        act.operation(),
+                        act.oid()
+                    )));
+                }
+                Err(Transport::Http(e)) if e.is_connect() => return Err(Error::Unreachable(e)),
+                Err(Transport::Http(e)) if e.is_builder() => {
+                    return Err(Error::InvalidInput(e.to_string()));
+                }
+                Err(Transport::Http(e)) => {
                     // Whatever happened, do not trust this session any more:
                     // the next call logs in again.
                     self.poisoned = true;
@@ -698,16 +713,41 @@ fn closed_without_reply(e: &reqwest::Error) -> bool {
     e.is_request() && !e.is_timeout() && !e.is_connect() && !e.is_body() && !e.is_decode()
 }
 
+/// Why a request got no usable reply.
+enum Transport {
+    Http(reqwest::Error),
+    /// The reply body exceeds [`MAX_REPLY_BYTES`].
+    TooLarge,
+}
+
+/// Reads a reply body, refusing more than [`MAX_REPLY_BYTES`].
+async fn read_body(mut resp: reqwest::Response) -> std::result::Result<String, Transport> {
+    if resp
+        .content_length()
+        .is_some_and(|n| n > MAX_REPLY_BYTES as u64)
+    {
+        return Err(Transport::TooLarge);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(Transport::Http)? {
+        if body.len() + chunk.len() > MAX_REPLY_BYTES {
+            return Err(Transport::TooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
 /// Sends a request, retrying on the sporadic HTTP 500 / 406 answers.
 async fn send_with_quirks(
     build: impl Fn() -> reqwest::RequestBuilder,
     attempts: usize,
-) -> std::result::Result<(u16, String), reqwest::Error> {
+) -> std::result::Result<(u16, String), Transport> {
     let mut attempt = 1;
     loop {
-        let resp = build().send().await?;
+        let resp = build().send().await.map_err(Transport::Http)?;
         let status = resp.status().as_u16();
-        let text = resp.text().await?;
+        let text = read_body(resp).await?;
         if attempt >= attempts || !is_quirk(status, &text) {
             return Ok((status, text));
         }

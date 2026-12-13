@@ -1,9 +1,16 @@
 //! Inbound poller: reads the device inbox, stores new messages, deletes them
 //! from the device and queues `message.received` webhooks.
 //!
-//! Insert messages and webhook deliveries in one transaction, wake the
-//! dispatcher, then delete from the device. A later scan deduplicates entries
-//! still on the device by sender, reception time, text hash and occurrence.
+//! List the inbox, insert messages and webhook deliveries in one
+//! transaction, wake the dispatcher, then delete from the device. Each
+//! message is inserted in its own savepoint: one that cannot be stored stays
+//! on the device and does not hold up the others. A later scan deduplicates
+//! entries still on the device by sender, reception time, text hash and
+//! occurrence.
+//!
+//! The device is held for the unread count and the listing, then released:
+//! storage needs no device, and each deletion takes the device again, so
+//! that sends, a pause or a status read can run between two deletions.
 //!
 //! A message without a readable device time keeps its dedup key only while
 //! it is on the device: the key is released after a confirmed deletion, or
@@ -11,14 +18,14 @@
 //! outcome forces a full scan at the next poll, so that this happens before
 //! a new identical SMS can arrive.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use chrono_tz::Tz;
 use modem::InboundSms;
-use sqlx::{PgConnection, PgPool};
+use sqlx::{Acquire, PgConnection, PgPool};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -40,9 +47,40 @@ pub struct InboundPoller {
     pub webhook_wake: Arc<Notify>,
 }
 
-/// Normalized sender, device time, raw device time when unparseable, and
-/// text hash.
-type Fingerprint<'a> = (String, Option<NaiveDateTime>, &'a str, Vec<u8>);
+/// What identifies a stored inbound message, besides its occurrence number.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Fingerprint {
+    /// Sender as normalized by the gateway.
+    peer: String,
+    device_time: Option<NaiveDateTime>,
+    /// Raw device time when it cannot be parsed, empty otherwise.
+    raw_time: String,
+    body_sha256: Vec<u8>,
+}
+
+/// An inbox entry in the form it is stored in.
+struct Entry<'a> {
+    sms: &'a InboundSms,
+    text: String,
+    fingerprint: Fingerprint,
+    occurrence: i32,
+}
+
+/// Outcome of [`InboundPoller::store`].
+struct Stored {
+    queued_webhooks: bool,
+    /// Per inbox entry, whether it may be deleted from the device: it is in
+    /// the database, and so is every identical entry of the listing.
+    deletable: Vec<bool>,
+}
+
+/// Result of an inbox scan.
+struct Scan {
+    inbox: Vec<InboundSms>,
+    listed_at: Instant,
+    /// Unread count read just before the listing.
+    unread: u32,
+}
 
 #[derive(Default)]
 pub struct PollState {
@@ -80,12 +118,21 @@ impl InboundPoller {
             state.last_full_scan = None;
             return Ok(false);
         };
-        self.poll(&session, state).await?;
+        let scan = self.scan(&session, state).await?;
+        drop(session);
+        if let Some(scan) = scan {
+            self.ingest(state, scan).await?;
+        }
         self.modem.set_last_poll(Utc::now());
         Ok(true)
     }
 
-    async fn poll(&self, session: &ModemSession<'_>, state: &mut PollState) -> anyhow::Result<()> {
+    /// Checks the unread count and lists the inbox when a scan is due.
+    async fn scan(
+        &self,
+        session: &ModemSession<'_>,
+        state: &PollState,
+    ) -> anyhow::Result<Option<Scan>> {
         let unread = session.unread_count().await?;
         let full_due = state.last_full_scan.is_none_or(|t| {
             t.elapsed() >= Duration::from_secs(self.config.full_scan_interval_secs)
@@ -93,18 +140,26 @@ impl InboundPoller {
         let news = unread > 0
             && (self.config.delete_after_ingest || state.unread_at_last_scan != Some(unread));
         if !news && !full_due {
-            return Ok(());
+            return Ok(None);
         }
+        Ok(Some(Scan {
+            inbox: session.inbox().await?,
+            listed_at: Instant::now(),
+            unread,
+        }))
+    }
 
-        let mut inbox = session.inbox().await?;
-        let listed_at = Instant::now();
-        let queued_webhooks = self.store(&inbox).await?;
-        state.unread_at_last_scan = Some(unread);
-        if queued_webhooks {
+    async fn ingest(&self, state: &mut PollState, scan: Scan) -> anyhow::Result<()> {
+        let stored = self.store(&scan.inbox).await?;
+        state.unread_at_last_scan = Some(scan.unread);
+        if stored.queued_webhooks {
             self.webhook_wake.notify_one();
         }
-        if !self.config.delete_after_ingest || inbox.is_empty() {
-            state.last_full_scan = Some(listed_at);
+        // An entry that could not be stored stays on the device: scan again
+        // at the next poll to retry it.
+        let all_stored = stored.deletable.iter().all(|ok| *ok);
+        if !self.config.delete_after_ingest || scan.inbox.is_empty() {
+            state.last_full_scan = all_stored.then_some(scan.listed_at);
             return Ok(());
         }
 
@@ -112,25 +167,34 @@ impl InboundPoller {
         // dedup key, the next poll must scan the inbox again: this also
         // covers an early return on a database error.
         state.last_full_scan = None;
-        if self.delete_ingested(session, &mut inbox).await? {
-            state.last_full_scan = Some(listed_at);
+        if self.delete_ingested(&scan.inbox, &stored.deletable).await? && all_stored {
+            state.last_full_scan = Some(scan.listed_at);
         }
         Ok(())
     }
 
     /// Deletes stored messages from the device; returns whether the device
     /// confirmed every deletion.
+    ///
+    /// Each deletion takes the device for itself. Waiting for it queues
+    /// behind the device users already waiting (the lock is fair), so a send
+    /// waits for one deletion at most, and a pause stops the deletions.
     async fn delete_ingested(
         &self,
-        session: &ModemSession<'_>,
-        inbox: &mut [InboundSms],
+        inbox: &[InboundSms],
+        deletable: &[bool],
     ) -> anyhow::Result<bool> {
-        // Highest index first, in case the device renumbers the remaining
-        // entries after a deletion.
-        inbox.sort_by_key(|sms| std::cmp::Reverse(sms.inbox_ref.index));
         let mut confirmed = true;
-        for sms in inbox.iter() {
-            match session.delete(&sms.inbox_ref).await {
+        // From the last listed entry backwards: on the TP-Link, a deletion
+        // moves the entries listed after it, never the ones before.
+        for (sms, _) in inbox.iter().zip(deletable).rev().filter(|(_, ok)| **ok) {
+            let Ok(session) = self.modem.session().await else {
+                tracing::info!("modem paused, remaining deletions left for the next scan");
+                return Ok(false);
+            };
+            let deleted = session.delete(&sms.inbox_ref).await;
+            drop(session);
+            match deleted {
                 Ok(true) => {
                     if sms.received_at.is_none() {
                         self.record_undated_deletion(sms).await?;
@@ -139,7 +203,7 @@ impl InboundPoller {
                 Ok(false) => {
                     tracing::debug!(
                         index = sms.inbox_ref.index,
-                        "SMS already gone from the device"
+                        "SMS not found where listed, left for the next scan"
                     );
                     confirmed = false;
                 }
@@ -157,11 +221,12 @@ impl InboundPoller {
         Ok(confirmed)
     }
 
-    /// Stores new messages; returns whether webhook deliveries were queued.
+    /// Stores new messages, each in its own savepoint: an entry that cannot
+    /// be stored is logged and skipped, and stays on the device.
     ///
     /// The listing must be complete: an undated occurrence it does not
     /// contain is considered gone from the device.
-    async fn store(&self, inbox: &[InboundSms]) -> anyhow::Result<bool> {
+    async fn store(&self, inbox: &[InboundSms]) -> anyhow::Result<Stored> {
         let keyword_apps = apps::with_keywords(&self.pool).await?;
         let default_app = match &self.config.default_app {
             Some(name) => apps::find_by_name(&self.pool, name)
@@ -175,89 +240,160 @@ impl InboundPoller {
         let entries: Vec<_> = inbox
             .iter()
             .map(|sms| {
-                let from = self.policy.sender(&sms.from);
-                let body_sha256 = sha256(&sms.text);
-                let count = counts
-                    .entry((
-                        from.clone(),
-                        sms.received_at,
-                        sms.unparsed_received_at.as_str(),
-                        body_sha256.clone(),
-                    ))
-                    .or_default();
+                let (text, fingerprint) = self.stored_form(sms);
+                let count = counts.entry(fingerprint.clone()).or_default();
                 *count += 1;
-                (sms, from, body_sha256, *count)
+                Entry {
+                    sms,
+                    text,
+                    fingerprint,
+                    occurrence: *count,
+                }
             })
             .collect();
 
         let mut tx = self.pool.begin().await?;
         release_unlisted_undated(&mut tx, &counts).await?;
-        let mut queued = false;
+        let mut queued_webhooks = false;
+        let mut stored = Vec::with_capacity(entries.len());
+        let mut failed = HashSet::new();
         let scanned_at = Utc::now();
-        for (sms, from, body_sha256, occurrence) in entries {
-            let reply_timestamp = sms
-                .received_at
-                .and_then(|at| self.timezone.from_local_datetime(&at).single())
-                .map(|at| at.with_timezone(&Utc))
-                .filter(|at| *at <= scanned_at);
-            let received_at = sms
-                .received_at
-                .map(|at| device_time_to_utc(self.timezone, at));
-            let (app_id, routed_by) = self
-                .route(
-                    &mut tx,
-                    &from,
-                    &sms.text,
-                    reply_timestamp,
+        for entry in &entries {
+            let mut savepoint = tx.begin().await?;
+            let inserted = self
+                .insert(
+                    &mut savepoint,
+                    entry,
+                    scanned_at,
                     &keyword_apps,
                     default_app.as_ref(),
                 )
-                .await?;
-            let inserted: Option<Message> = sqlx::query_as(&format!(
-                "INSERT INTO messages (id, app_id, direction, status, peer, body, body_sha256,
-                                       device_received_at, received_at, routed_by,
-                                       unparsed_device_time, inbox_occurrence)
-                 VALUES ($1, $2, 'inbound', 'received', $3, $4, $5, $6, $7, $8, $9, $10)
-                 ON CONFLICT (
-                    peer, COALESCE(device_received_at, '-infinity'::timestamp),
-                    unparsed_device_time, body_sha256, inbox_occurrence
-                 ) WHERE direction = 'inbound'
-                     AND (device_received_at IS NOT NULL OR inbox_removed_at IS NULL)
-                 DO NOTHING
-                 RETURNING {MESSAGE_COLUMNS}"
-            ))
-            .bind(Uuid::now_v7())
-            .bind(app_id)
-            .bind(&from)
-            .bind(&sms.text)
-            .bind(body_sha256)
-            .bind(sms.received_at)
-            .bind(received_at.unwrap_or(scanned_at))
-            .bind(routed_by)
-            .bind(&sms.unparsed_received_at)
-            .bind(occurrence)
-            .fetch_optional(&mut *tx)
-            .await?;
-            let Some(message) = inserted else {
-                continue; // already stored by a previous scan
-            };
-            tracing::info!(
-                message_id = %message.id,
-                from = %Masked(&from),
-                routed_by,
-                "inbound message stored"
-            );
-            metrics::counter!(m::INBOUND_MESSAGES, "routed_by" => routed_by).increment(1);
-            queued |= webhooks::enqueue(&mut tx, EventType::Received, &message).await?;
+                .await;
+            match inserted {
+                Ok(inserted) => {
+                    savepoint.commit().await?;
+                    stored.push(true);
+                    let Some((message, routed_by, queued)) = inserted else {
+                        continue; // already stored by a previous scan
+                    };
+                    tracing::info!(
+                        message_id = %message.id,
+                        from = %Masked(&entry.fingerprint.peer),
+                        routed_by,
+                        "inbound message stored"
+                    );
+                    metrics::counter!(m::INBOUND_MESSAGES, "routed_by" => routed_by).increment(1);
+                    queued_webhooks |= queued;
+                }
+                Err(e) => {
+                    savepoint.rollback().await?;
+                    tracing::warn!(
+                        index = entry.sms.inbox_ref.index,
+                        from = %Masked(&entry.fingerprint.peer),
+                        error = %e,
+                        "cannot store inbound message, left on the device"
+                    );
+                    stored.push(false);
+                    failed.insert(&entry.fingerprint);
+                }
+            }
         }
         tx.commit().await?;
-        Ok(queued)
+        // Deleting an identical entry would let the one left on the device
+        // take its occurrence number at the next scan, and be taken for it.
+        let deletable = entries
+            .iter()
+            .zip(stored)
+            .map(|(entry, ok)| ok && !failed.contains(&entry.fingerprint))
+            .collect();
+        Ok(Stored {
+            queued_webhooks,
+            deletable,
+        })
+    }
+
+    /// Text and fingerprint of an entry as stored. PostgreSQL refuses U+0000
+    /// in `text` and `jsonb` values: it is replaced with U+FFFD, the same way
+    /// at every scan.
+    fn stored_form(&self, sms: &InboundSms) -> (String, Fingerprint) {
+        let text = replace_nul(&sms.text);
+        let fingerprint = Fingerprint {
+            peer: self.policy.sender(&replace_nul(&sms.from)),
+            device_time: sms.received_at,
+            raw_time: replace_nul(&sms.unparsed_received_at),
+            body_sha256: sha256(&text),
+        };
+        (text, fingerprint)
+    }
+
+    /// Routes and inserts an entry unless already stored; returns the new
+    /// message, its routing rule, and whether a webhook delivery was queued.
+    async fn insert(
+        &self,
+        conn: &mut PgConnection,
+        entry: &Entry<'_>,
+        scanned_at: DateTime<Utc>,
+        keyword_apps: &[App],
+        default_app: Option<&App>,
+    ) -> sqlx::Result<Option<(Message, &'static str, bool)>> {
+        let Fingerprint {
+            peer,
+            device_time,
+            raw_time,
+            body_sha256,
+        } = &entry.fingerprint;
+        let reply_timestamp = device_time
+            .and_then(|at| self.timezone.from_local_datetime(&at).single())
+            .map(|at| at.with_timezone(&Utc))
+            .filter(|at| *at <= scanned_at);
+        let received_at = device_time.map(|at| device_time_to_utc(self.timezone, at));
+        let (app_id, routed_by) = self
+            .route(
+                conn,
+                peer,
+                &entry.text,
+                reply_timestamp,
+                keyword_apps,
+                default_app,
+            )
+            .await?;
+        let inserted: Option<Message> = sqlx::query_as(&format!(
+            "INSERT INTO messages (id, app_id, direction, status, peer, body, body_sha256,
+                                   device_received_at, received_at, routed_by,
+                                   unparsed_device_time, inbox_occurrence)
+             VALUES ($1, $2, 'inbound', 'received', $3, $4, $5, $6, $7, $8, $9, $10)
+             ON CONFLICT (
+                peer, COALESCE(device_received_at, '-infinity'::timestamp),
+                unparsed_device_time, body_sha256, inbox_occurrence
+             ) WHERE direction = 'inbound'
+                 AND (device_received_at IS NOT NULL OR inbox_removed_at IS NULL)
+             DO NOTHING
+             RETURNING {MESSAGE_COLUMNS}"
+        ))
+        .bind(Uuid::now_v7())
+        .bind(app_id)
+        .bind(peer)
+        .bind(&entry.text)
+        .bind(body_sha256)
+        .bind(device_time)
+        .bind(received_at.unwrap_or(scanned_at))
+        .bind(routed_by)
+        .bind(raw_time)
+        .bind(entry.occurrence)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some(message) = inserted else {
+            return Ok(None);
+        };
+        let queued = webhooks::enqueue(conn, EventType::Received, &message).await?;
+        Ok(Some((message, routed_by, queued)))
     }
 
     /// An undated fingerprint can be reused by a later SMS: once the device
     /// confirmed a deletion, release its highest active occurrence, keeping
     /// the remaining occurrence numbers contiguous.
     async fn record_undated_deletion(&self, sms: &InboundSms) -> sqlx::Result<()> {
+        let (_, fingerprint) = self.stored_form(sms);
         sqlx::query(
             "UPDATE messages SET inbox_removed_at = now() WHERE id = (
                  SELECT id FROM messages
@@ -268,9 +404,9 @@ impl InboundPoller {
                  LIMIT 1
              )",
         )
-        .bind(self.policy.sender(&sms.from))
-        .bind(&sms.unparsed_received_at)
-        .bind(sha256(&sms.text))
+        .bind(fingerprint.peer)
+        .bind(fingerprint.raw_time)
+        .bind(fingerprint.body_sha256)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -319,15 +455,15 @@ impl InboundPoller {
 /// listed entries keep the numbers `1..=count`.
 async fn release_unlisted_undated(
     conn: &mut PgConnection,
-    listed: &HashMap<Fingerprint<'_>, i32>,
+    listed: &HashMap<Fingerprint, i32>,
 ) -> sqlx::Result<()> {
     let (mut peers, mut raw_times, mut hashes, mut counts) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for ((peer, received_at, raw_time, body_sha256), count) in listed {
-        if received_at.is_none() {
-            peers.push(peer.as_str());
-            raw_times.push(*raw_time);
-            hashes.push(body_sha256.as_slice());
+    for (fingerprint, count) in listed {
+        if fingerprint.device_time.is_none() {
+            peers.push(fingerprint.peer.as_str());
+            raw_times.push(fingerprint.raw_time.as_str());
+            hashes.push(fingerprint.body_sha256.as_slice());
             counts.push(*count);
         }
     }
@@ -350,6 +486,11 @@ async fn release_unlisted_undated(
     .execute(conn)
     .await?;
     Ok(())
+}
+
+/// Replaces U+0000, which PostgreSQL refuses in `text` and `jsonb` values.
+fn replace_nul(s: &str) -> String {
+    s.replace('\0', "\u{FFFD}")
 }
 
 /// The app whose keyword is the first word of `text` (case-insensitive).

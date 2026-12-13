@@ -136,15 +136,11 @@ fn fingerprint(entry: &InboxEntry) -> u64 {
     h
 }
 
-/// Finds the message to delete in a fresh listing: preferably at the same
-/// index, but only an entry that is still the same message (indexes are
-/// reused after deletion, so a matching index alone proves nothing).
-fn resolve(entries: &[InboxEntry], index: u32, wanted: u64) -> Option<usize> {
-    let same = |e: &InboxEntry| fingerprint(e) == wanted;
-    entries
-        .iter()
-        .position(|e| e.index == index && same(e))
-        .or_else(|| entries.iter().position(same))
+/// Whether a freshly read entry is the listed message: same index, and
+/// same sender, text and raw reception time (indexes are reused after
+/// deletion, so a matching index alone proves nothing).
+fn is_listed_message(entry: &InboxEntry, index: u32, listed: u64) -> bool {
+    entry.index == index && fingerprint(entry) == listed
 }
 
 /// Parsed `InboxRef::locator`: `p=<page>;s=<stack>;f=<fingerprint hex>`.
@@ -253,24 +249,27 @@ impl SmsModem for TplinkModem {
                 inbox_ref.locator
             ))
         })?;
+        // Four requests: the box is reloaded, the page of the listing read
+        // again, and the message deleted only if it is still there.
         let mut client = self.client.lock().await;
         let deleted = client
-            .delete_sms_resolved(|entries| resolve(entries, inbox_ref.index, wanted.fingerprint))
+            .delete_sms_on_page(wanted.page, |e| {
+                is_listed_message(e, inbox_ref.index, wanted.fingerprint)
+            })
             .await
             .map_err(map_err)?;
         match &deleted {
-            Some(entry) => {
-                if entry.location.page != wanted.page || entry.location.stack != wanted.stack {
-                    debug!(
-                        index = inbox_ref.index,
-                        new_index = entry.index,
-                        "message had moved in the inbox before deletion"
-                    );
-                }
-            }
+            Some(entry) if entry.location.stack != wanted.stack => debug!(
+                index = inbox_ref.index,
+                listed = %wanted.stack,
+                read = %entry.location.stack,
+                "message deleted at another stack than listed"
+            ),
+            Some(_) => {}
             None => debug!(
                 index = inbox_ref.index,
-                "message already gone from the inbox"
+                page = wanted.page,
+                "message no longer on its inbox page, left for the next scan"
             ),
         }
         Ok(deleted.is_some())
@@ -335,21 +334,23 @@ mod tests {
     }
 
     #[test]
-    fn delete_resolution_never_trusts_a_reused_index() {
-        let wanted = entry(2, "+33600000002", "code 1234");
-        let fp = fingerprint(&wanted);
-        // Same index, same message.
-        let fresh = [entry(3, "+33600000003", "other"), wanted.clone()];
-        assert_eq!(resolve(&fresh, 2, fp), Some(1));
-        // The message moved to another index.
-        let moved = [
-            entry(2, "+33600000009", "newer"),
-            entry(5, "+33600000002", "code 1234"),
-        ];
-        assert_eq!(resolve(&moved, 2, fp), Some(1));
-        // Index reused by a different message, original gone: delete nothing.
-        let reused = [entry(2, "+33600000002", "code 9999")];
-        assert_eq!(resolve(&reused, 2, fp), None);
+    fn deletion_requires_the_listed_index_and_message() {
+        let listed = entry(2, "+33600000002", "code 1234");
+        let fp = fingerprint(&listed);
+        assert!(is_listed_message(&listed, 2, fp));
+        // Index reused by a different message.
+        assert!(!is_listed_message(
+            &entry(2, "+33600000002", "code 9999"),
+            2,
+            fp
+        ));
+        // An identical message at another index may be one that arrived
+        // after the listing, not stored yet.
+        assert!(!is_listed_message(
+            &entry(5, "+33600000002", "code 1234"),
+            2,
+            fp
+        ));
     }
 
     #[test]

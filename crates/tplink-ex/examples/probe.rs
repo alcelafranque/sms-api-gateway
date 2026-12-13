@@ -342,15 +342,20 @@ async fn mark_read(client: &mut Client, index: u32) -> Result<(), Error> {
 }
 
 async fn delete(client: &mut Client, index: u32) -> Result<(), Error> {
+    let entries = client.inbox().await?;
+    let Some(listed) = entries.into_iter().find(|e| e.index == index) else {
+        println!("no message with index {index}");
+        return Ok(());
+    };
     match client
-        .delete_sms_resolved(|entries| entries.iter().position(|e| e.index == index))
+        .delete_sms_on_page(listed.location.page, |e| e.same_entry(&listed))
         .await?
     {
         Some(e) => {
             println!("deleted:");
             print_entry(&e, true);
         }
-        None => println!("no message with index {index}"),
+        None => println!("message [{index}] changed or moved since the listing, nothing deleted"),
     }
     Ok(())
 }
