@@ -5,6 +5,7 @@
 mod api;
 mod inbound;
 mod outbound;
+mod retention;
 mod webhooks;
 
 use std::sync::Arc;
