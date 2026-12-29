@@ -6,7 +6,6 @@ use std::time::Duration;
 use anyhow::Context;
 use modem::SmsModem;
 use tokio::sync::Notify;
-use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::api::dev::DevModem;
@@ -14,6 +13,7 @@ use crate::api::{self, AppState};
 use crate::config::{Config, ModemKind};
 use crate::modem_ctl::{ModemHandle, PauseState};
 use crate::phone::NumberPolicy;
+use crate::supervisor::Tasks;
 use crate::webhooks::Dispatcher;
 use crate::workers::inbound::InboundPoller;
 use crate::workers::outbound::OutboundWorker;
@@ -78,9 +78,10 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("cannot listen on {addr}"))?;
 
-    let mut tasks = JoinSet::new();
+    let mut tasks = Tasks::new();
 
     tasks.spawn(
+        "outbound worker",
         OutboundWorker {
             pool: pool.clone(),
             modem: modem.clone(),
@@ -91,6 +92,7 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
         .run(shutdown.clone()),
     );
     tasks.spawn(
+        "inbound poller",
         InboundPoller {
             pool: pool.clone(),
             modem: modem.clone(),
@@ -101,22 +103,23 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
         }
         .run(shutdown.clone()),
     );
-    tasks.spawn(dispatcher.run(shutdown.clone()));
-    tasks.spawn(workers::status_refresher(
-        modem.clone(),
-        Duration::from_secs(modem_config.status_interval_secs.max(5)),
-        shutdown.clone(),
-    ));
-    tasks.spawn(workers::stats(
-        pool.clone(),
-        prometheus.clone(),
-        shutdown.clone(),
-    ));
-    tasks.spawn(workers::retention(
-        pool.clone(),
-        config.retention.clone(),
-        shutdown.clone(),
-    ));
+    tasks.spawn("webhook dispatcher", dispatcher.run(shutdown.clone()));
+    tasks.spawn(
+        "status refresher",
+        workers::status_refresher(
+            modem.clone(),
+            Duration::from_secs(modem_config.status_interval_secs.max(5)),
+            shutdown.clone(),
+        ),
+    );
+    tasks.spawn(
+        "stats",
+        workers::stats(pool.clone(), prometheus.clone(), shutdown.clone()),
+    );
+    tasks.spawn(
+        "retention job",
+        workers::retention(pool.clone(), config.retention.clone(), shutdown.clone()),
+    );
 
     let state = AppState {
         pool: pool.clone(),
@@ -130,48 +133,28 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     };
 
     let header_timeout = Duration::from_secs(config.server.header_timeout_secs);
-    let mut servers = JoinSet::new();
     if let Some((addr, metrics_listener)) = metrics_listener {
         tracing::info!(%addr, "metrics listening");
         let router = api::metrics_router(state.clone());
-        servers.spawn(http_server::serve(
-            metrics_listener,
-            router,
-            header_timeout,
-            shutdown.clone(),
-        ));
+        tasks.spawn(
+            "metrics server",
+            http_server::serve(metrics_listener, router, header_timeout, shutdown.clone()),
+        );
     }
     tracing::info!(%addr, "API listening");
     let router = api::router(state, config.metrics.listen.is_none());
-    servers.spawn(http_server::serve(
-        listener,
-        router,
-        header_timeout,
-        shutdown.clone(),
-    ));
+    tasks.spawn(
+        "API server",
+        http_server::serve(listener, router, header_timeout, shutdown.clone()),
+    );
 
-    tokio::select! {
-        _ = shutdown_signal() => tracing::info!("shutdown requested"),
-        res = servers.join_next() => {
-            tracing::error!(?res, "HTTP server stopped unexpectedly");
-        }
-    }
-    shutdown.cancel();
-
+    // Runs until a signal, or until a task stops on its own: a failure.
     let grace = Duration::from_secs(config.server.shutdown_timeout_secs);
-    let drain = async {
-        while servers.join_next().await.is_some() {}
-        while tasks.join_next().await.is_some() {}
-    };
-    if tokio::time::timeout(grace, drain).await.is_err() {
-        tracing::warn!("shutdown grace period elapsed, aborting remaining tasks");
-        servers.abort_all();
-        tasks.abort_all();
-    }
+    let result = tasks.supervise(shutdown_signal(), &shutdown, grace).await;
     modem.shutdown().await;
     pool.close().await;
     tracing::info!("stopped");
-    Ok(())
+    result
 }
 
 async fn shutdown_signal() {

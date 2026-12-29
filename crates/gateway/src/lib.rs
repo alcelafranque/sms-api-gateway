@@ -13,5 +13,6 @@ pub mod modem_ctl;
 pub mod phone;
 pub mod server;
 pub mod sms_text;
+pub mod supervisor;
 pub mod webhooks;
 pub mod workers;

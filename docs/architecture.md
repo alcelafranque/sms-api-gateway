@@ -83,6 +83,14 @@ Inside the gateway, `serve` starts these tasks:
 | Stats | `workers` | Publishes queue depth gauges every 15 s. |
 | Retention job | `workers` | Purges old texts, messages and webhook deliveries. |
 
+None of these tasks is expected to end before shutdown. If one does, by
+panicking or returning, `serve` logs it at `error` level with its name,
+shuts the others down as on `SIGTERM` (within
+`server.shutdown_timeout_secs`), and returns an error: the process exits
+with a non-zero status and the container runtime restarts it, instead of
+answering `/healthz` while, for instance, no SMS is sent any more. A
+requested shutdown (`SIGTERM`, Ctrl-C) exits with status 0.
+
 Every piece of state lives in PostgreSQL, apart from the in-memory session
 health and the cached radio status. The gateway can be restarted at any
 time; see below for what happens to a send interrupted by a crash.

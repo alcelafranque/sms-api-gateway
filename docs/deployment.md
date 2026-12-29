@@ -136,7 +136,13 @@ The pause is stored in the database: it survives pod restarts.
 
 ### Probes
 
-- `/healthz` always answers `200` while the process runs.
+- `/healthz` always answers `200` while the process runs. The process does
+  not keep running with a dead part: if an HTTP server or a background task
+  (outbound worker, inbound poller, webhook dispatcher...) stops on its
+  own, after a panic for instance, the gateway logs it at `error` level
+  with the task's name, shuts down gracefully and exits with a non-zero
+  status, for Kubernetes (or the Compose `restart` policy) to start it
+  again.
 - `/readyz` answers `200` when the database answers **and** the device
   session is `ok` or `paused`. It answers `503` when the database is down,
   when the last device call failed (device unreachable, login refused...),
