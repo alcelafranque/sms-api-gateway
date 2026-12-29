@@ -357,10 +357,11 @@ impl InboundPoller {
             raw_time,
             body_sha256,
         } = &entry.fingerprint;
+        // The message was received before the scan: a later device time
+        // means the device clock runs ahead of the gateway's.
         let reply_timestamp = device_time
             .and_then(|at| self.timezone.from_local_datetime(&at).single())
-            .map(|at| at.with_timezone(&Utc))
-            .filter(|at| *at <= scanned_at);
+            .map(|at| at.with_timezone(&Utc).min(scanned_at));
         let received_at = device_time.map(|at| device_time_to_utc(self.timezone, at));
         let (app_id, routed_by) = self
             .route(

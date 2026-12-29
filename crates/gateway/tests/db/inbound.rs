@@ -144,6 +144,49 @@ async fn routes_by_keyword_then_reply_then_default(pool: PgPool) {
 }
 
 #[sqlx::test(migrator = "gateway::db::MIGRATOR")]
+async fn replies_are_routed_when_the_device_clock_is_ahead(pool: PgPool) {
+    let (otp, _) = create_app(&pool, "otp", None, &[], false).await;
+    let (device, handle) = mock_modem();
+    queue(&pool, otp.id, "+33612345678", "your code").await;
+    OutboundWorker {
+        pool: pool.clone(),
+        modem: handle.clone(),
+        config: config().outbound,
+        wake: wake(),
+        webhook_wake: wake(),
+    }
+    .step()
+    .await
+    .unwrap();
+
+    let poller = poller(&pool, &handle, InboundConfig::default());
+    // A reply received right after the send, by a device whose clock runs
+    // ten minutes ahead of the gateway's.
+    let ahead = chrono::Utc::now() + chrono::Duration::minutes(10);
+    let device_time = ahead.with_timezone(&poller.timezone).naive_local();
+    device.inject_inbound_at("+33612345678", "thanks", Some(device_time));
+    // Without a device time, the reply rule is still skipped.
+    device.inject_inbound_at("+33612345678", "no time", None);
+    poller.poll_once(&mut PollState::default()).await.unwrap();
+
+    let s = |v: &str| v.to_string();
+    assert_eq!(
+        inbound(&pool).await,
+        [
+            (s("+33612345678"), s("thanks"), Some(otp.id), s("reply")),
+            (s("+33612345678"), s("no time"), None, s("none")),
+        ]
+    );
+    // The reception time stays the one the device reported.
+    let received_at: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT received_at FROM messages WHERE body = 'thanks'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(received_at > chrono::Utc::now() + chrono::Duration::minutes(9));
+}
+
+#[sqlx::test(migrator = "gateway::db::MIGRATOR")]
 async fn legacy_duplicate_keywords_go_to_the_oldest_app(pool: PgPool) {
     create_app(&pool, "newer", None, &[], false).await;
     let (older, _) = create_app(&pool, "older", None, &[], false).await;

@@ -427,8 +427,15 @@ most one app, by the first rule that matches:
    claims it, before the modem call. This is a timing heuristic for
    routing. An attempt later than the device timestamp
    is ineligible, including one in the same second when the device reports
-   whole seconds. A missing, ambiguous or future reception time skips this
-   rule.
+   whole seconds. A device timestamp later than the scan that lists the
+   message means that the device clock runs ahead of the gateway's: the
+   scan time is used instead, since the message was received before it.
+   An attempt made between the real reception and the scan can then be
+   taken for the one the message answers. A device clock running behind
+   the gateway's is not compensated: the attempts made within that lag
+   before the reception look later than the message and are ineligible.
+   A missing or ambiguous reception time skips this rule. The stored
+   `received_at` is not clamped: it is the device time, as reported.
 3. **Default.** `inbound.default_app`, if set and enabled. A name that
    matches no app, or a disabled app, is reported by a warning at
    start-up (the gateway still starts: the app may be created later)
