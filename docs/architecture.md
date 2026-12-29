@@ -225,12 +225,18 @@ Retries happen in exactly one case: the send failed with `Unavailable`
 (nothing reached the device) and the message has made fewer than
 `outbound.max_attempts` attempts. The message goes back to `queued` with
 `next_attempt_at = now + min(retry_base_secs * 2^(attempts - 1),
-retry_max_secs)`. With the defaults (10 s base, 600 s cap, 5 attempts) the
-delays are 10, 20, 40 and 80 s, and the fifth failure ends in `failed`.
+retry_max_secs)`. With the defaults (10 s base, 120 s cap, 12 attempts) the
+delays are 10, 20, 40 and 80 s, then 120 s seven times: the twelfth attempt
+comes at least 990 s (16.5 minutes) after the first, and its failure ends
+in `failed`. A device that reboots or updates its firmware is unreachable
+for a few minutes, an `Unavailable` error that is always safe to retry:
+the messages are sent once it is back instead of failing.
 
 On top of the per-message backoff, consecutive `Unavailable` errors slow
 the worker itself down with the same formula, so that a device outage does
-not burn the attempts of every queued message in a few seconds.
+not burn the attempts of every queued message in a few seconds. With the
+120 s cap, the worker resumes sending at most 2 minutes after the device is
+back.
 
 `Rejected` and `Protocol` end in `failed` at once. `Unknown` ends in
 `unknown` at once.

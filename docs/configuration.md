@@ -146,12 +146,21 @@ not verified on hardware yet; see
 | Key | Default | Description |
 |---|---|---|
 | `min_interval_ms` | `3000` | Minimum delay between two send attempts. |
-| `max_attempts` | `5` | Attempts for a message failing with a retryable error (nothing reached the device). Other errors are never retried. |
+| `max_attempts` | `12` | Attempts for a message failing with a retryable error (nothing reached the device). Other errors are never retried. |
 | `retry_base_secs` | `10` | Backoff base: the delay after attempt *n* is `retry_base_secs * 2^(n-1)`... |
-| `retry_max_secs` | `600` | ...capped at this value. |
+| `retry_max_secs` | `120` | ...capped at this value. |
 | `sending_stale_secs` | `600` | A message left in `sending` longer than this (gateway crash during a send) is moved to `unknown`. Must exceed `modem.op_timeout_secs`. |
 | `idle_poll_ms` | `1000` | Queue polling interval when idle (minimum 100). New messages wake the worker anyway. |
 | `daily_quota` | `1000` | Messages one app may have accepted over the last 24 hours; `0` = unlimited. See below. |
+
+With the default retry settings, the delays between the attempts of a
+message are 10, 20, 40, 80, then 120 s: its 12 attempts span about 16
+minutes, so a device that reboots or updates its firmware for a few
+minutes does not make messages fail. While the device is unreachable, the
+worker itself also waits up to `retry_max_secs` between two attempts, so
+it resumes sending at most 2 minutes after the device is back. Version 0.2
+defaulted to 5 attempts and a 600 s cap, which gave up after 150 s; a
+configuration that sets these keys keeps its values.
 
 `daily_quota` bounds what a leaked API key can send. `POST /v1/messages`
 counts the outbound messages the app created over the last 24 hours (a

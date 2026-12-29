@@ -320,6 +320,20 @@ mod tests {
     }
 
     #[test]
+    fn default_retries_outlast_a_device_reboot() {
+        let config = OutboundConfig::default();
+        let unavailable = Err(ModemError::Unavailable("rebooting".into()));
+        let delays: Vec<u64> = (1..)
+            .map_while(|attempt| decide(&unavailable, attempt, &config).retry_in)
+            .map(|delay| delay.as_secs())
+            .collect();
+        // A reboot or a firmware update takes a few minutes.
+        assert!(delays.iter().sum::<u64>() >= 15 * 60, "{delays:?}");
+        // The worker resumes within 2 minutes once the device is back.
+        assert!(delays.iter().all(|&delay| delay <= 120), "{delays:?}");
+    }
+
+    #[test]
     fn send_outcomes_map_to_distinct_statuses() {
         let sent = decide(&Ok(SendOutcome::Sent), 1, &config());
         assert_eq!(

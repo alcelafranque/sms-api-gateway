@@ -228,9 +228,9 @@ impl Default for OutboundConfig {
     fn default() -> Self {
         Self {
             min_interval_ms: 3000,
-            max_attempts: 5,
+            max_attempts: 12,
             retry_base_secs: 10,
-            retry_max_secs: 600,
+            retry_max_secs: 120,
             sending_stale_secs: 600,
             idle_poll_ms: 1000,
             daily_quota: 1000,

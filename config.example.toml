@@ -76,10 +76,13 @@ keep_sent_messages = false
 min_interval_ms = 3000
 # Attempts for a message failing with a retryable error (device
 # unreachable, session lost). Other errors are never retried.
-max_attempts = 5
-# Exponential backoff between retries: base * 2^(attempt-1), capped.
+max_attempts = 12
+# Exponential backoff between retries: base * 2^(attempt-1), capped. With
+# these values the delays are 10, 20, 40, 80, then 120 s: the retries span
+# about 16 minutes, enough for a device reboot or firmware update, and the
+# worker resumes at most 2 minutes after the device is back.
 retry_base_secs = 10
-retry_max_secs = 600
+retry_max_secs = 120
 # A message left in "sending" longer than this (gateway crash during a
 # send) is moved to "unknown". Must exceed modem.op_timeout_secs.
 sending_stale_secs = 600
