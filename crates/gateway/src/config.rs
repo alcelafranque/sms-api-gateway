@@ -24,6 +24,9 @@ const MAX_RETENTION_DAYS: u32 = 36_500;
 const MIN_POLL_INTERVAL_MS: u64 = 100;
 /// Upper bound of `webhooks.concurrency`.
 const MAX_CONCURRENCY: usize = 1000;
+/// Upper bound of `outbound.daily_quota`: the largest per-app quota
+/// (`apps.daily_quota`, an SQL `integer`).
+const MAX_DAILY_QUOTA: u32 = i32::MAX as u32;
 
 /// String settings read verbatim from the environment: figment would
 /// otherwise parse values such as a numeric password into numbers.
@@ -216,6 +219,9 @@ pub struct OutboundConfig {
     pub sending_stale_secs: u64,
     /// Queue polling interval when idle.
     pub idle_poll_ms: u64,
+    /// Messages an app may have accepted over the last 24 hours, whatever
+    /// became of them (0 = unlimited). `apps.daily_quota` overrides it.
+    pub daily_quota: u32,
 }
 
 impl Default for OutboundConfig {
@@ -227,6 +233,7 @@ impl Default for OutboundConfig {
             retry_max_secs: 600,
             sending_stale_secs: 600,
             idle_poll_ms: 1000,
+            daily_quota: 1000,
         }
     }
 }
@@ -268,11 +275,16 @@ pub struct ValidationConfig {
     /// Maximum SMS segments per message. A single SMS holds 160 GSM-7
     /// septets or 70 UCS-2 units, each segment of a concatenated one 153 / 67.
     pub max_segments: u32,
-    /// If non-empty, recipients must start with one of these E.164 prefixes.
+    /// If non-empty, recipients must start with one of these E.164 prefixes
+    /// (`"+"` allows every country). Empty: only the country calling code
+    /// of `default_region` is allowed.
     pub allowed_prefixes: Vec<String>,
     /// Recipients starting with one of these E.164 prefixes are refused
     /// (takes precedence over `allowed_prefixes`).
     pub denied_prefixes: Vec<String>,
+    /// Accept premium-rate and shared-cost numbers, refused by default even
+    /// when `allowed_prefixes` matches them.
+    pub allow_premium_rate: bool,
 }
 
 impl Default for ValidationConfig {
@@ -282,6 +294,7 @@ impl Default for ValidationConfig {
             max_segments: 5,
             allowed_prefixes: Vec::new(),
             denied_prefixes: Vec::new(),
+            allow_premium_rate: false,
         }
     }
 }
@@ -424,6 +437,7 @@ impl Config {
         check("server.body_limit_bytes", s.body_limit_bytes, 1..)?;
         check("database.max_connections", d.max_connections, 1..)?;
         check("outbound.max_attempts", o.max_attempts, 1..)?;
+        check("outbound.daily_quota", o.daily_quota, ..=MAX_DAILY_QUOTA)?;
         check("validation.max_segments", v.max_segments, 1..=255)?;
         check("webhooks.concurrency", w.concurrency, 1..=MAX_CONCURRENCY)?;
         let min_poll = MIN_POLL_INTERVAL_MS;
@@ -560,6 +574,8 @@ mod tests {
                 ("webhooks.poll_interval_ms", "0"),
                 ("webhooks.retry_schedule_secs", "[10, 9223372036854775807]"),
                 ("webhooks.concurrency", "100000"),
+                // Does not fit the per-app quota column.
+                ("outbound.daily_quota", "2147483648"),
             ] {
                 jail.clear_env();
                 let var = format!("{ENV_PREFIX}{}", key.replace('.', "__").to_uppercase());

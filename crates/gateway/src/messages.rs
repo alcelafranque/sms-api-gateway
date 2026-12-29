@@ -205,10 +205,43 @@ pub enum InsertOutcome {
         message: Message,
         same_request: bool,
     },
+    /// The app is disabled (it was disabled after the request was
+    /// authenticated). Nothing was stored.
+    AppDisabled,
+    /// The app already had `quota` messages accepted over the last 24
+    /// hours. Nothing was stored, and the idempotency key is still free.
+    QuotaExceeded {
+        quota: i64,
+        /// Seconds until the window has room for one more message.
+        retry_after_secs: u64,
+    },
 }
 
-pub async fn insert_outbound(pool: &PgPool, new: NewOutbound<'_>) -> sqlx::Result<InsertOutcome> {
+/// Stores a queued outbound message, unless the app is disabled or has
+/// reached its daily quota: `apps.daily_quota`, else `default_quota`
+/// (`0` = unlimited). Every outbound message created over the last 24
+/// hours counts, whatever became of it. A replay of an idempotency key
+/// returns the existing message without counting.
+pub async fn insert_outbound(
+    pool: &PgPool,
+    new: NewOutbound<'_>,
+    default_quota: u32,
+) -> sqlx::Result<InsertOutcome> {
     let request_hash = sha256(&serde_json::json!([new.to, new.text, new.client_ref]).to_string());
+    let mut tx = pool.begin().await?;
+    // Serializes the inserts of the app with each other, so that the quota
+    // is counted without races, and with `apps::set_enabled`, so that no
+    // message is queued once the app is disabled. FOR UPDATE would also
+    // block the foreign key checks of other inserts referencing the app.
+    let app: Option<(bool, Option<i32>)> =
+        sqlx::query_as("SELECT enabled, daily_quota FROM apps WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(new.app_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let quota = match app {
+        Some((true, quota)) => quota.map_or(i64::from(default_quota), i64::from),
+        _ => return Ok(InsertOutcome::AppDisabled),
+    };
     let created: Option<Message> = sqlx::query_as(&format!(
         "INSERT INTO messages (id, app_id, direction, status, peer, body, body_sha256, client_ref,
                                idempotency_key, request_hash, next_attempt_at)
@@ -224,9 +257,34 @@ pub async fn insert_outbound(pool: &PgPool, new: NewOutbound<'_>) -> sqlx::Resul
     .bind(new.client_ref)
     .bind(new.idempotency_key)
     .bind(&request_hash)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?;
     if let Some(message) = created {
+        if quota > 0 {
+            // The message whose departure from the window makes room for
+            // one more: the (quota + 1)-th newest, this one included. It
+            // exists only when the quota is exceeded.
+            let wait: Option<i64> = sqlx::query_scalar(
+                "SELECT ceil(extract(epoch FROM created_at + interval '24 hours' - now()))::bigint
+                 FROM messages
+                 WHERE app_id = $1 AND direction = 'outbound'
+                   AND created_at > now() - interval '24 hours'
+                 ORDER BY created_at DESC
+                 OFFSET $2 LIMIT 1",
+            )
+            .bind(new.app_id)
+            .bind(quota)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(wait) = wait {
+                tx.rollback().await?;
+                return Ok(InsertOutcome::QuotaExceeded {
+                    quota,
+                    retry_after_secs: wait.max(1) as u64,
+                });
+            }
+        }
+        tx.commit().await?;
         return Ok(InsertOutcome::Created(message));
     }
     #[derive(sqlx::FromRow)]
@@ -241,8 +299,9 @@ pub async fn insert_outbound(pool: &PgPool, new: NewOutbound<'_>) -> sqlx::Resul
     ))
     .bind(new.app_id)
     .bind(new.idempotency_key)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(InsertOutcome::Existing {
         same_request: existing.request_hash.as_deref() == Some(request_hash.as_slice()),
         message: existing.message,

@@ -37,6 +37,7 @@ pub async fn create_app(
             admin,
             webhook_url: webhook_url.map(Into::into),
             keywords: keywords.iter().map(|k| k.to_string()).collect(),
+            daily_quota: None,
         },
     )
     .await
@@ -91,12 +92,13 @@ pub async fn queue(pool: &PgPool, app_id: Uuid, to: &str, text: &str) -> Message
             client_ref: None,
             idempotency_key: None,
         },
+        config().outbound.daily_quota,
     )
     .await
     .unwrap();
     match outcome {
         InsertOutcome::Created(message) => message,
-        InsertOutcome::Existing { .. } => unreachable!("no idempotency key"),
+        _ => unreachable!("no idempotency key, enabled app, quota not reached"),
     }
 }
 

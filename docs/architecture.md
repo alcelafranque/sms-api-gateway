@@ -145,10 +145,38 @@ outcome to `Unavailable`: repeating a read is always safe.
 
 ## Outbound messages
 
-`POST /v1/messages` validates the request (E.164 normalization, prefix
-policy, text length in SMS segments, idempotency key), stores the message
-as `queued` and wakes the outbound worker. It returns `202 Accepted`
+`POST /v1/messages` validates the request (E.164 normalization,
+destination policy, text length in SMS segments, idempotency key), checks
+the app's daily quota, stores the message as `queued` and wakes the
+outbound worker. It returns `202 Accepted`
 immediately; the send itself is asynchronous.
+
+### Daily quota
+
+The quota (`outbound.daily_quota`, or `apps.daily_quota`) is checked when a
+message is stored, in one transaction:
+
+1. Lock the app row with `SELECT ... FOR NO KEY UPDATE` and check that the
+   app is still enabled. The stores of one app thus run one after the
+   other, and wait for `app disable`, which takes the same lock: a request
+   authenticated just before the disable gets the same `403` as the
+   authentication. `FOR UPDATE` would also block the foreign key checks of
+   the other rows referencing the app (inbound messages, webhook
+   deliveries).
+2. Insert the message, `ON CONFLICT DO NOTHING` on the idempotency key. A
+   replay creates no row: the existing message is returned without
+   counting.
+3. If a row was created, count the app's outbound messages created over
+   the last 24 hours, this one included, newest first through the
+   `(app_id, created_at, id)` index, stopping at quota + 1. Over the
+   quota, roll back, which also frees the idempotency key, and answer
+   `429` with the time until the message whose departure makes room
+   leaves the window.
+
+Concurrent requests of one app cannot exceed the quota, since each one
+counts after the previous one committed. Every outbound message counts,
+whatever its status, so that failing sends cannot be used to get around
+the quota.
 
 ### State machine
 
@@ -481,6 +509,7 @@ Client applications.
 | `enabled` | A disabled app's key is refused (`403`), its queued messages are cancelled, and it receives no webhooks or inbound routing. |
 | `webhook_url`, `webhook_secret` | Webhook target and HMAC secret (stored in clear: it is needed to sign). |
 | `inbound_keywords` | Upper-case keywords for inbound routing. |
+| `daily_quota` | Messages the app may have accepted over the last 24 hours. `NULL` follows `outbound.daily_quota`, `0` is unlimited. |
 
 ### `messages`
 

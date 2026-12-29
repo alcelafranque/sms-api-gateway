@@ -85,6 +85,11 @@ retry_max_secs = 600
 sending_stale_secs = 600
 # Queue polling interval when idle (new messages wake the worker anyway).
 idle_poll_ms = 1000
+# Messages one app may have accepted over the last 24 hours (sliding
+# window), whatever became of them; 0 = unlimited. It counts messages, not
+# SMS: each one can take up to validation.max_segments billed SMS. Per-app
+# override: sms-gateway app update NAME --daily-quota N.
+daily_quota = 1000
 
 [inbound]
 # unread_count check interval.
@@ -110,10 +115,15 @@ default_region = "FR"
 # as UCS-2: 70 / 67 UTF-16 units, emoji counting twice. Default 5 segments:
 # 765 GSM-7 or 335 UCS-2 characters.
 max_segments = 5
-# If non-empty, only these E.164 prefixes are accepted as recipients.
-allowed_prefixes = []        # example: ["+33"]
+# Accepted recipients, as E.164 prefixes. Empty: only the country calling
+# code of default_region (+33 for FR). ["+"] accepts every country.
+allowed_prefixes = []        # example: ["+33", "+32"]
 # Refused E.164 prefixes; checked before allowed_prefixes.
-denied_prefixes = []         # example: ["+3389", "+3381", "+3382"]
+denied_prefixes = []         # example: ["+881", "+882"]
+# Accept premium-rate and shared-cost numbers (in France, the 08 numbers
+# other than 0800 to 0809). Refused by default, even when allowed_prefixes
+# matches them.
+allow_premium_rate = false
 
 [webhooks]
 timeout_secs = 10

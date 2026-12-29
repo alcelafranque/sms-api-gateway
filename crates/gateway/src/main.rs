@@ -46,6 +46,10 @@ enum AppCommand {
         /// Inbound keyword routed to this app (repeatable, or comma-separated).
         #[arg(long = "keyword")]
         keywords: Vec<String>,
+        /// Messages the app may send per 24 hours (0 = unlimited). Default:
+        /// outbound.daily_quota.
+        #[arg(long, value_parser = clap::value_parser!(i32).range(0..))]
+        daily_quota: Option<i32>,
     },
     /// List apps.
     List,
@@ -65,6 +69,13 @@ enum AppCommand {
         /// Replace the inbound keywords (comma-separated; empty to clear).
         #[arg(long)]
         keywords: Option<String>,
+        /// Messages the app may send per 24 hours (0 = unlimited).
+        #[arg(long, conflicts_with = "default_daily_quota",
+              value_parser = clap::value_parser!(i32).range(0..))]
+        daily_quota: Option<i32>,
+        /// Follow outbound.daily_quota again.
+        #[arg(long)]
+        default_daily_quota: bool,
     },
     /// Disable an app: its API key stops working, its queued SMS are
     /// cancelled (status failed) and no webhook is sent to it.
@@ -108,7 +119,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Command::App { command } => {
             let pool = db::connect(&config.database).await?;
-            app_command(&pool, command).await
+            app_command(&pool, command, config.outbound.daily_quota).await
         }
     }
 }
@@ -121,13 +132,31 @@ fn validate_webhook_url(url: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn app_command(pool: &sqlx::PgPool, command: AppCommand) -> anyhow::Result<()> {
+/// An app's daily quota for display; `None` follows `default`
+/// (`outbound.daily_quota`).
+fn daily_quota_label(quota: Option<i32>, default: u32) -> String {
+    let label = |n: i64| match n {
+        0 => "unlimited".to_owned(),
+        n => n.to_string(),
+    };
+    match quota {
+        Some(n) => label(n.into()),
+        None => format!("{} (default)", label(default.into())),
+    }
+}
+
+async fn app_command(
+    pool: &sqlx::PgPool,
+    command: AppCommand,
+    default_quota: u32,
+) -> anyhow::Result<()> {
     match command {
         AppCommand::Create {
             name,
             admin,
             webhook_url,
             keywords,
+            daily_quota,
         } => {
             if let Some(url) = &webhook_url {
                 validate_webhook_url(url)?;
@@ -139,12 +168,17 @@ async fn app_command(pool: &sqlx::PgPool, command: AppCommand) -> anyhow::Result
                     admin,
                     webhook_url,
                     keywords,
+                    daily_quota,
                 },
             )
             .await?;
             println!("app:            {}", app.name);
             println!("id:             {}", app.id);
             println!("admin:          {}", app.admin);
+            println!(
+                "daily quota:    {}",
+                daily_quota_label(app.daily_quota, default_quota)
+            );
             println!("api key:        {key}");
             if let Some(secret) = &app.webhook_secret {
                 println!("webhook secret: {secret}");
@@ -153,18 +187,19 @@ async fn app_command(pool: &sqlx::PgPool, command: AppCommand) -> anyhow::Result
         }
         AppCommand::List => {
             println!(
-                "{:<24} {:<7} {:<5} {:<14} {:<20} {:<20} WEBHOOK",
-                "NAME", "ENABLED", "ADMIN", "KEY PREFIX", "KEYWORDS", "CREATED"
+                "{:<24} {:<7} {:<5} {:<14} {:<20} {:<20} {:<19} WEBHOOK",
+                "NAME", "ENABLED", "ADMIN", "KEY PREFIX", "KEYWORDS", "CREATED", "DAILY QUOTA"
             );
             for app in apps::list(pool).await? {
                 println!(
-                    "{:<24} {:<7} {:<5} {:<14} {:<20} {:<20} {}",
+                    "{:<24} {:<7} {:<5} {:<14} {:<20} {:<20} {:<19} {}",
                     app.name,
                     app.enabled,
                     app.admin,
                     app.key_prefix,
                     app.inbound_keywords.join(","),
                     app.created_at.format("%Y-%m-%d %H:%M:%S"),
+                    daily_quota_label(app.daily_quota, default_quota),
                     app.webhook_url.as_deref().unwrap_or("-"),
                 );
             }
@@ -176,6 +211,8 @@ async fn app_command(pool: &sqlx::PgPool, command: AppCommand) -> anyhow::Result
             no_webhook,
             rotate_webhook_secret,
             keywords,
+            daily_quota,
+            default_daily_quota,
         } => {
             if let Some(url) = &webhook_url {
                 validate_webhook_url(url)?;
@@ -189,16 +226,22 @@ async fn app_command(pool: &sqlx::PgPool, command: AppCommand) -> anyhow::Result
                 },
                 rotate_webhook_secret,
                 keywords: keywords.map(|k| vec![k]),
+                daily_quota: if default_daily_quota {
+                    Some(None)
+                } else {
+                    daily_quota.map(Some)
+                },
             };
             let Some((app, secret)) = apps::update(pool, &name, req).await? else {
                 bail!("no app named {name:?}");
             };
             println!(
-                "app {} updated (admin: {}, keywords: [{}], webhook: {})",
+                "app {} updated (admin: {}, keywords: [{}], webhook: {}, daily quota: {})",
                 app.name,
                 app.admin,
                 app.inbound_keywords.join(","),
                 app.webhook_url.as_deref().unwrap_or("-"),
+                daily_quota_label(app.daily_quota, default_quota),
             );
             if let Some(secret) = secret {
                 println!("new webhook secret: {secret}");

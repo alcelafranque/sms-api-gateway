@@ -59,6 +59,7 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
 
     let config = Arc::new(config);
     let policy = Arc::new(NumberPolicy::new(&config.validation));
+    tracing::info!(destinations = %policy, "outbound destination policy");
     let outbound_wake = Arc::new(Notify::new());
     let webhook_wake = Arc::new(Notify::new());
     let shutdown = CancellationToken::new();

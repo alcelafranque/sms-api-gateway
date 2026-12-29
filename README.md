@@ -13,8 +13,9 @@ retries only when they are safe, and inbound polling with deduplication.
 
 ## Features
 
-- **REST API**: per-app API keys, `Idempotency-Key` support, message history
-  with cursor pagination, OpenAPI document and Swagger UI.
+- **REST API**: per-app API keys and daily quotas, `Idempotency-Key`
+  support, message history with cursor pagination, OpenAPI document and
+  Swagger UI.
 - **Outbound queue** in PostgreSQL, with pacing between sends and retries
   only when nothing reached the device. A send whose outcome cannot be known
   ends as `unknown` and is never sent twice.
@@ -23,8 +24,9 @@ retries only when they are safe, and inbound polling with deduplication.
   to a recent outbound SMS, or to a default app.
 - **Webhooks** for received, sent, failed and unknown messages, signed with
   HMAC-SHA256, retried with backoff, every attempt logged.
-- **Validation**: E.164 normalization, allowed/denied prefixes, GSM-7/UCS-2
-  segment counting.
+- **Validation**: E.164 normalization, destinations limited to the home
+  country and premium-rate numbers refused by default, allowed/denied
+  prefixes, GSM-7/UCS-2 segment counting.
 - **Operations**: pause/resume to free the device session for its web UI
   (persisted across restarts), Prometheus metrics, health and readiness
   probes, JSON logs, masked phone numbers, retention purge of texts and old
@@ -221,6 +223,11 @@ needed. See [CONTRIBUTING.md](CONTRIBUTING.md).
 - The API speaks plain HTTP: put it behind a TLS reverse proxy when it
   crosses an untrusted network. The dedicated metrics listener is
   unauthenticated.
+- A leaked API key is bounded by the app's daily quota (1000 messages per
+  24 hours by default) and the destination policy (by default, numbers of
+  the country of `validation.default_region` only, no premium-rate or
+  shared-cost numbers). `sms-gateway app disable` stops it, including the
+  messages it has queued.
 - SMS texts are not logged and phone numbers are masked, except at `trace`
   level for `tplink_ex`. A retention job erases texts after 30 days and
   deletes messages after a year by default.

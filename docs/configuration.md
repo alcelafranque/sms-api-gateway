@@ -151,6 +151,20 @@ not verified on hardware yet; see
 | `retry_max_secs` | `600` | ...capped at this value. |
 | `sending_stale_secs` | `600` | A message left in `sending` longer than this (gateway crash during a send) is moved to `unknown`. Must exceed `modem.op_timeout_secs`. |
 | `idle_poll_ms` | `1000` | Queue polling interval when idle (minimum 100). New messages wake the worker anyway. |
+| `daily_quota` | `1000` | Messages one app may have accepted over the last 24 hours; `0` = unlimited. See below. |
+
+`daily_quota` bounds what a leaked API key can send. `POST /v1/messages`
+counts the outbound messages the app created over the last 24 hours (a
+sliding window), whatever became of them: failed (including those
+cancelled by `app disable`) and `unknown` messages count too. Beyond the quota it answers
+[`429 quota_exceeded`](api.md#daily-quota) with a `Retry-After` header. A
+replay of an `Idempotency-Key` creates nothing, so it does not count and is
+still answered. The quota counts messages, not SMS: a message can take up
+to `validation.max_segments` segments, each billed as one SMS, so the
+defaults allow up to 5000 billed SMS per app and per day. An app's own
+quota, set with `sms-gateway app create` or `app update --daily-quota N`
+(`0` = unlimited), replaces this value; `app update --default-daily-quota`
+goes back to it.
 
 ### `[inbound]`
 
@@ -168,10 +182,50 @@ not verified on hardware yet; see
 |---|---|---|
 | `default_region` | `"FR"` | ISO 3166 region used to parse national numbers (recipients and senders without a leading `+`). |
 | `max_segments` | `5` | Maximum SMS segments per outbound message (1 to 255). See [SMS length](#sms-length). |
-| `allowed_prefixes` | `[]` | If non-empty, recipients must start with one of these E.164 prefixes (e.g. `["+33"]`). |
-| `denied_prefixes` | `[]` | Recipients starting with one of these E.164 prefixes are refused, even if also allowed (e.g. premium-rate ranges). |
+| `allowed_prefixes` | `[]` | Accepted recipients, as E.164 prefixes (e.g. `["+33", "+32"]`). Empty: only the country calling code of `default_region`. `["+"]` accepts every country. |
+| `denied_prefixes` | `[]` | Recipients starting with one of these E.164 prefixes are refused, even if also allowed. |
+| `allow_premium_rate` | `false` | Accept premium-rate and shared-cost numbers, refused by default even when `allowed_prefixes` matches them. |
 
-Prefixes are compared with the normalized E.164 recipient.
+Prefixes are compared with the normalized E.164 recipient. A recipient is
+refused with `422 destination_not_allowed` when it matches a denied
+prefix, when it is not allowed, or when it is a premium-rate or
+shared-cost number and `allow_premium_rate` is `false`. `serve` logs the
+resulting policy at start-up (`outbound destination policy`).
+
+With `allowed_prefixes = []`, only numbers with the country calling code of
+`default_region` are accepted: `+33` for `FR`. Some codes are shared by
+several countries (`+1` covers the United States, Canada and most of the
+Caribbean), and some territories have their own code: the French overseas
+departments use `+262`, `+590`, `+594` and `+596`, which `FR` does not
+include. List every code to accept in `allowed_prefixes`; `["+"]` (a bare
+`+`, which every number starts with) is the explicit opt-in for every
+country.
+
+`allow_premium_rate = false` refuses the numbers that the libphonenumber
+metadata (bundled with the `phonenumber` crate, which the gateway uses for
+parsing) classifies as premium rate or shared cost, in every country. In
+France, that is every `08` number except `0800` to `0809` (free, or charged
+as a normal call): shared cost for `0810`, `0811`, `0820`, `0821`, `0825`,
+`0826`, `0840`, `0842`, `0844` and `0884`, premium rate for the other
+`081`, `082`, `083`, `085`, `086`, `088` and `089` numbers. The rest of
+`08` (`0841`, `0843`, `0845` to `0849`, `087` and a few `0836` numbers) is
+not valid and refused as such. Short codes (such as the 5-digit French
+SMS+ numbers) are not valid E.164 numbers either and are always refused.
+Not covered: ranges that the metadata does not classify as premium rate or
+shared cost, and services billed through an ordinary mobile or fixed
+number; refuse them with `denied_prefixes`.
+
+Version 0.2 accepted every valid number and had no daily quota. To restore
+that behaviour:
+
+```toml
+[outbound]
+daily_quota = 0
+
+[validation]
+allowed_prefixes = ["+"]
+allow_premium_rate = true
+```
 
 ### `[webhooks]`
 
@@ -214,6 +268,7 @@ Start-up fails when:
 | Keys | Accepted values |
 |---|---|
 | `server.request_timeout_secs`, `server.body_limit_bytes`, `database.max_connections`, `outbound.max_attempts` | 1 or more |
+| `outbound.daily_quota` | 0 to 2147483647 |
 | `outbound.idle_poll_ms`, `webhooks.poll_interval_ms` | 100 or more |
 | `database.connect_timeout_secs`, `modem.op_timeout_secs`, `webhooks.timeout_secs`, `webhooks.connect_timeout_secs`, each delay of `webhooks.retry_schedule_secs` | 1 to 31536000 (one year) |
 | `modem.status_interval_secs`, `outbound.retry_base_secs`, `outbound.retry_max_secs`, `outbound.sending_stale_secs`, `inbound.poll_interval_secs`, `retention.interval_secs` | 0 to 31536000 (one year) |
@@ -226,7 +281,7 @@ A value of 0 where it is refused would make every request or device call
 time out or an idle worker poll the database in a loop. The upper limits
 keep durations within what timers, dates and database intervals can
 represent. Where `0` disables a feature (retention rules, reply
-correlation), it remains accepted.
+correlation, daily quota), it remains accepted.
 
 ## SMS length
 

@@ -11,6 +11,7 @@ routes are not part of the OpenAPI document.
 - [Messages](#messages)
   - [The message object](#the-message-object)
   - [Send an SMS](#send-an-sms)
+  - [Daily quota](#daily-quota)
   - [Get a message](#get-a-message)
   - [List messages](#list-messages)
 - [Modem](#modem)
@@ -61,6 +62,8 @@ sms-gateway app update billing --keywords PAY,INVOICE      # replace keywords ("
 sms-gateway app update billing --webhook-url https://billing.example.com/v2/sms
 sms-gateway app update billing --rotate-webhook-secret
 sms-gateway app update billing --no-webhook
+sms-gateway app update billing --daily-quota 5000           # 0 = unlimited
+sms-gateway app update billing --default-daily-quota        # back to outbound.daily_quota
 sms-gateway app update ops --admin false
 sms-gateway app rotate-key billing
 sms-gateway app disable billing                            # app enable billing
@@ -73,6 +76,7 @@ sms-gateway app disable billing                            # app enable billing
 app:            billing
 id:             019a8c5e-7f3a-7c21-9b4e-2f1d6c0a9e11
 admin:          false
+daily quota:    1000 (default)
 api key:        sgw_0123456789ab_<secret>
 webhook secret: whsec_<64 hex characters>
 
@@ -85,6 +89,11 @@ webhook secret when it generates one (`--rotate-webhook-secret`, or a
 webhook URL set on an app that had none). Keywords are case-insensitive
 and stored upper-case; `--keyword` is repeatable and accepts
 comma-separated values. Webhook URLs must be `http` or `https`.
+
+Each app is limited to a number of messages per 24 hours, the
+[daily quota](#daily-quota): `outbound.daily_quota` (1000 by default),
+unless `app create` or `app update` gave it its own with `--daily-quota N`
+(`0` = unlimited). `app list` shows it.
 
 `app disable` makes the app's API key answer `403` and cancels its queued
 messages: they end in `failed` with the error `app disabled before the
@@ -116,7 +125,8 @@ change.
 | 413 | `payload_too_large` | Body larger than `server.body_limit_bytes` (64 KiB by default). |
 | 415 | `unsupported_media_type` | Body without `Content-Type: application/json`. |
 | 422 | `validation_failed` | Invalid JSON body (syntax, missing or unknown field), invalid recipient, empty or too long text, invalid `client_ref`. |
-| 422 | `destination_not_allowed` | Recipient refused by `validation.allowed_prefixes` / `denied_prefixes`. |
+| 422 | `destination_not_allowed` | Recipient refused by the [destination policy](configuration.md#validation): another country than that of `validation.default_region` (unless `validation.allowed_prefixes` allows it), a prefix of `validation.denied_prefixes`, or a premium-rate or shared-cost number. |
+| 429 | `quota_exceeded` | The app reached its [daily quota](#daily-quota). The `Retry-After` header gives the seconds to wait. |
 | 500 | `internal_error` | Unexpected server error (details are in the logs only). |
 
 ## Messages
@@ -214,8 +224,12 @@ Response: `202 Accepted` with the message (status `queued`) and a
 with `GET /v1/messages/{id}` or the `message.*` webhooks. Messages are
 accepted while the modem is paused or unreachable; they wait in the queue.
 
-The recipient is normalized to E.164 before the prefix policy is applied,
-so `0899...` and `+33899...` are treated alike.
+The recipient is normalized to E.164 before the destination policy is
+applied, so `0612...` and `+33612...` are treated alike. By default, only
+numbers of the country of `validation.default_region` (`+33`) are
+accepted, and premium-rate and shared-cost numbers (such as French `081`,
+`082` and `089` numbers) are refused with `422 destination_not_allowed`;
+see [validation](configuration.md#validation).
 
 #### Idempotency
 
@@ -230,6 +244,34 @@ response it did not get:
 
 Keys are scoped to the calling app and kept as long as the message exists
 (see `retention.message_days`).
+
+### Daily quota
+
+An app can have at most its daily quota of messages accepted over any 24
+hours (a sliding window): `outbound.daily_quota`, 1000 by default, or the
+app's own quota (see [managing apps](#managing-apps-cli)). Beyond it,
+`POST /v1/messages` stores nothing and answers:
+
+```http
+HTTP/1.1 429 Too Many Requests
+Retry-After: 3417
+Content-Type: application/json
+
+{"error": {"code": "quota_exceeded", "message": "daily quota reached: 1000 messages per 24 hours"}}
+```
+
+`Retry-After` is the number of seconds until the window has room for one
+more message, that is until the oldest message counted leaves it (or
+several, if the quota was lowered).
+
+- Every message accepted with `202` counts, whatever became of it: failed
+  (including those cancelled by `app disable`) and `unknown` messages
+  count too.
+- A replay of an `Idempotency-Key` creates nothing: it does not count and
+  is still answered `202` with the original message when the quota is
+  reached. A refused request does not use up its key.
+- The quota counts messages, not SMS: a message can take up to
+  `validation.max_segments` segments, each billed as one SMS.
 
 ### Get a message
 

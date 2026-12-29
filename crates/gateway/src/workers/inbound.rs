@@ -530,6 +530,7 @@ mod tests {
             webhook_url: None,
             webhook_secret: None,
             inbound_keywords: keywords.iter().map(|k| k.to_string()).collect(),
+            daily_quota: None,
             created_at: Utc::now(),
         }
     }
