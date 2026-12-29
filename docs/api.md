@@ -86,6 +86,13 @@ webhook URL set on an app that had none). Keywords are case-insensitive
 and stored upper-case; `--keyword` is repeatable and accepts
 comma-separated values. Webhook URLs must be `http` or `https`.
 
+`app disable` makes the app's API key answer `403` and cancels its queued
+messages: they end in `failed` with the error `app disabled before the
+send`, without webhook, and the command prints how many were cancelled. A
+message already being sent is not interrupted, but if it is then
+scheduled for a retry, the retry is cancelled too. `app enable` does not
+restore cancelled messages: send them again if needed.
+
 ## Errors
 
 Every error has the same shape:
@@ -170,7 +177,7 @@ Outbound statuses:
 | `sending` | Being sent. |
 | `sent` | The device confirmed the message left it. |
 | `submitted` | The device accepted the message without confirming it left. |
-| `failed` | The device refused it, or it stayed unreachable for `outbound.max_attempts` attempts. |
+| `failed` | The device refused it, it stayed unreachable for `outbound.max_attempts` attempts, or its app was disabled before it was sent. |
 | `unknown` | The outcome cannot be known (for example a timeout after the request reached the device). The gateway never re-sends such a message. |
 
 `sent`, `submitted`, `failed` and `unknown` are final. Neither `sent` nor

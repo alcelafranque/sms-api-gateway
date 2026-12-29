@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use gateway::api::dev::{DevModem, Fault};
+use gateway::apps;
 use gateway::messages::Status;
 use gateway::modem_ctl::ModemHandle;
 use gateway::workers::outbound::{OutboundWorker, Step};
@@ -146,4 +147,75 @@ async fn interrupted_send_becomes_unknown(pool: PgPool) {
     assert_eq!(message(&pool, msg.id).await.status, Status::Unknown);
     assert_eq!(worker.step().await.unwrap(), Step::Idle);
     assert!(dev.sent().is_empty());
+}
+
+async fn set_status(pool: &PgPool, id: uuid::Uuid, status: &str) {
+    sqlx::query("UPDATE messages SET status = $2, next_attempt_at = now() WHERE id = $1")
+        .bind(id)
+        .bind(status)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+#[sqlx::test(migrator = "gateway::db::MIGRATOR")]
+async fn disabling_an_app_cancels_its_queue_until_it_is_enabled_again(pool: PgPool) {
+    let (app, _) = create_app(&pool, "leaked", Some("http://127.0.0.1:9/hook"), &[], false).await;
+    let (other, _) = create_app(&pool, "other", None, &[], false).await;
+    let (dev, handle) = modem();
+    let worker = worker(&pool, &handle);
+    let queued = queue(&pool, app.id, "+33612345678", "queued").await;
+    let in_flight = queue(&pool, app.id, "+33612345678", "in flight").await;
+    let unrelated = queue(&pool, other.id, "+33612345678", "other app").await;
+    let orphan = queue(&pool, other.id, "+33612345678", "no app").await;
+    sqlx::query("UPDATE messages SET app_id = NULL WHERE id = $1")
+        .bind(orphan.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    set_status(&pool, in_flight.id, "sending").await;
+
+    assert_eq!(
+        apps::set_enabled(&pool, "leaked", false).await.unwrap(),
+        Some(1)
+    );
+    let cancelled = message(&pool, queued.id).await;
+    assert_eq!(
+        (cancelled.status, cancelled.last_error.as_deref()),
+        (Status::Failed, Some("app disabled before the send"))
+    );
+    // The send in progress is not interrupted, but its retry is never
+    // claimed and the reaper cancels it.
+    assert_eq!(message(&pool, in_flight.id).await.status, Status::Sending);
+    set_status(&pool, in_flight.id, "queued").await;
+    assert_eq!(worker.step().await.unwrap(), attempted(Status::Sent));
+    assert_eq!(worker.step().await.unwrap(), attempted(Status::Sent));
+    assert_eq!(worker.step().await.unwrap(), Step::Idle);
+    assert_eq!(worker.reap_disabled().await.unwrap(), 1);
+    assert_eq!(message(&pool, in_flight.id).await.status, Status::Failed);
+
+    // A message still queued when the app is enabled again is cancelled
+    // before the app can send.
+    set_status(&pool, in_flight.id, "queued").await;
+    assert_eq!(
+        apps::set_enabled(&pool, "leaked", true).await.unwrap(),
+        Some(1)
+    );
+    assert_eq!(message(&pool, in_flight.id).await.status, Status::Failed);
+    assert_eq!(worker.step().await.unwrap(), Step::Idle);
+
+    // Enabling an enabled app leaves its queue alone.
+    let fresh = queue(&pool, app.id, "+33612345678", "after enable").await;
+    assert_eq!(
+        apps::set_enabled(&pool, "leaked", true).await.unwrap(),
+        Some(0)
+    );
+    assert_eq!(worker.step().await.unwrap(), attempted(Status::Sent));
+    assert_eq!(sent_texts(&dev), ["other app", "no app", "after enable"]);
+    assert_eq!(message(&pool, unrelated.id).await.status, Status::Sent);
+    // No webhook for the cancelled messages.
+    assert_eq!(
+        deliveries(&pool).await,
+        [("message.sent".to_string(), app.id, Some(fresh.id))]
+    );
 }

@@ -5,7 +5,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Postgres, QueryBuilder};
+use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -247,6 +247,32 @@ pub async fn insert_outbound(pool: &PgPool, new: NewOutbound<'_>) -> sqlx::Resul
         same_request: existing.request_hash.as_deref() == Some(request_hash.as_slice()),
         message: existing.message,
     })
+}
+
+/// `last_error` of the queued messages cancelled because their app is
+/// disabled.
+pub const APP_DISABLED_ERROR: &str = "app disabled before the send";
+
+/// Moves the queued outbound messages of disabled apps (only those of
+/// `app_id`, when given) to `failed`. No webhook is queued: a disabled app
+/// receives none. Messages already being sent are left alone; one that
+/// comes back to `queued` for a retry is cancelled by a later call.
+/// Returns the number of messages cancelled.
+pub async fn cancel_queued_of_disabled_apps(
+    conn: &mut PgConnection,
+    app_id: Option<Uuid>,
+) -> sqlx::Result<u64> {
+    let res = sqlx::query(
+        "UPDATE messages m SET status = 'failed', last_error = $2, updated_at = now()
+         FROM apps a
+         WHERE m.app_id = a.id AND NOT a.enabled AND m.status = 'queued'
+           AND ($1::uuid IS NULL OR a.id = $1)",
+    )
+    .bind(app_id)
+    .bind(APP_DISABLED_ERROR)
+    .execute(conn)
+    .await?;
+    Ok(res.rows_affected())
 }
 
 pub async fn get_for_app(pool: &PgPool, app_id: Uuid, id: Uuid) -> sqlx::Result<Option<Message>> {

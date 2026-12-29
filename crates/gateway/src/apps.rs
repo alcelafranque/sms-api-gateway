@@ -9,6 +9,8 @@ use sqlx::PgPool;
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
+use crate::messages;
+
 const KEY_TAG: &str = "sgw_";
 const PREFIX_LEN: usize = 12;
 
@@ -146,13 +148,38 @@ pub async fn create(pool: &PgPool, req: CreateApp) -> anyhow::Result<(App, Strin
     Ok((app, key.key))
 }
 
-pub async fn set_enabled(pool: &PgPool, name: &str, enabled: bool) -> sqlx::Result<bool> {
-    let res = sqlx::query("UPDATE apps SET enabled = $2, updated_at = now() WHERE name = $1")
-        .bind(name)
+/// Enables or disables an app and cancels the queued messages of a disabled
+/// app (see [`messages::cancel_queued_of_disabled_apps`]): when disabling,
+/// in the same transaction; when enabling a disabled app, before it is
+/// enabled again, so that a message re-queued in the meantime is not sent.
+/// Enabling an enabled app leaves its queue alone. Returns `None` when no
+/// app has this name, else the number of messages cancelled.
+pub async fn set_enabled(pool: &PgPool, name: &str, enabled: bool) -> sqlx::Result<Option<u64>> {
+    let mut tx = pool.begin().await?;
+    // FOR NO KEY UPDATE, unlike FOR UPDATE, does not block the foreign key
+    // checks of the messages being inserted for this app.
+    let Some((id, was_enabled)): Option<(Uuid, bool)> =
+        sqlx::query_as("SELECT id, enabled FROM apps WHERE name = $1 FOR NO KEY UPDATE")
+            .bind(name)
+            .fetch_optional(&mut *tx)
+            .await?
+    else {
+        return Ok(None);
+    };
+    let mut cancelled = 0;
+    if enabled && !was_enabled {
+        cancelled = messages::cancel_queued_of_disabled_apps(&mut tx, Some(id)).await?;
+    }
+    sqlx::query("UPDATE apps SET enabled = $2, updated_at = now() WHERE id = $1")
+        .bind(id)
         .bind(enabled)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
-    Ok(res.rows_affected() == 1)
+    if !enabled {
+        cancelled = messages::cancel_queued_of_disabled_apps(&mut tx, Some(id)).await?;
+    }
+    tx.commit().await?;
+    Ok(Some(cancelled))
 }
 
 pub async fn rotate_key(pool: &PgPool, name: &str) -> sqlx::Result<Option<String>> {

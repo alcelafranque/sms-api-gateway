@@ -160,6 +160,7 @@ stateDiagram-v2
     sending --> submitted: device accepted, no confirmation
     sending --> queued: Unavailable and attempts < max_attempts
     sending --> failed: Rejected / Protocol, or Unavailable on the last attempt
+    queued --> failed: app disabled
     sending --> unknown: Unknown, or stuck in sending (gateway crash)
     sent --> [*]
     submitted --> [*]
@@ -173,7 +174,7 @@ stateDiagram-v2
 | `sending` | Claimed by the worker; the device call is in progress. | none |
 | `sent` | The device reported the message as sent (`sendResult` 1). | `message.sent` |
 | `submitted` | The device accepted the message but gave no usable result within the polling window (about 20 s): none at all, or only one that cannot be told apart from the result of a previous send. | `message.sent` |
-| `failed` | The device refused it, or every attempt found the device unavailable. | `message.failed` |
+| `failed` | The device refused it, every attempt found the device unavailable, or its app was disabled before the send. | `message.failed`, none when the app was disabled |
 | `unknown` | The outcome cannot be known. Never re-sent automatically. | `message.unknown` |
 
 Neither `sent` nor `submitted` is a delivery report: they only describe what
@@ -183,8 +184,9 @@ implemented.
 ### Claiming and pacing
 
 The worker claims the oldest due message (`status = 'queued' AND
-next_attempt_at <= now()`, ordered by `next_attempt_at, created_at`) and
-moves it to `sending` with `attempts + 1` in a single statement. It waits at
+next_attempt_at <= now()`, ordered by `next_attempt_at, created_at`) whose
+app is not disabled, and moves it to `sending` with `attempts + 1` in a
+single statement. It waits at
 least `outbound.min_interval_ms` between two attempts, because operators
 dislike bursts. When idle it sleeps until woken by a new message or for
 `outbound.idle_poll_ms`. While the modem is paused it claims nothing.
@@ -204,6 +206,19 @@ not burn the attempts of every queued message in a few seconds.
 
 `Rejected` and `Protocol` end in `failed` at once. `Unknown` ends in
 `unknown` at once.
+
+### Disabled apps
+
+Disabling an app (`sms-gateway app disable`) stops its messages, not only
+its API key: in the same transaction, its `queued` messages move to
+`failed` with the error `app disabled before the send`, and the worker
+never claims a message of a disabled app. A message already in `sending`
+is not interrupted. If that attempt ends in a retry, the message is back in
+`queued`; the worker cancels such messages every minute, together with the
+check for stale sends. Enabling the app again first cancels whatever is
+still queued, so nothing queued while the app was disabled is sent
+afterwards; cancelled messages are not restored. These messages get no
+webhook, since a disabled app receives none.
 
 ### Why `unknown` is never re-sent
 
@@ -463,7 +478,7 @@ Client applications.
 | `key_prefix` | Public lookup part of the API key (12 hex characters), unique. |
 | `key_hash` | SHA-256 of the full API key. The key itself is never stored. |
 | `admin` | May pause/resume the modem, read `/metrics` on the main listener, and use the dev routes. |
-| `enabled` | A disabled app's key is refused (`403`) and it receives no webhooks or inbound routing. |
+| `enabled` | A disabled app's key is refused (`403`), its queued messages are cancelled, and it receives no webhooks or inbound routing. |
 | `webhook_url`, `webhook_secret` | Webhook target and HMAC secret (stored in clear: it is needed to sign). |
 | `inbound_keywords` | Upper-case keywords for inbound routing. |
 

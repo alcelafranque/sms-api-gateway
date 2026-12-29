@@ -66,9 +66,11 @@ enum AppCommand {
         #[arg(long)]
         keywords: Option<String>,
     },
-    /// Disable an app: its API key stops working, no webhook is sent to it.
+    /// Disable an app: its API key stops working, its queued SMS are
+    /// cancelled (status failed) and no webhook is sent to it.
     Disable { name: String },
-    /// Re-enable a disabled app.
+    /// Re-enable a disabled app. SMS cancelled by the disable are not
+    /// restored.
     Enable { name: String },
     /// Replace an app's API key and print the new one (shown only once).
     RotateKey { name: String },
@@ -203,16 +205,19 @@ async fn app_command(pool: &sqlx::PgPool, command: AppCommand) -> anyhow::Result
             }
         }
         AppCommand::Disable { name } => {
-            if !apps::set_enabled(pool, &name, false).await? {
+            let Some(cancelled) = apps::set_enabled(pool, &name, false).await? else {
                 bail!("no app named {name:?}");
-            }
-            println!("app {name} disabled");
+            };
+            println!("app {name} disabled, {cancelled} queued message(s) cancelled");
         }
         AppCommand::Enable { name } => {
-            if !apps::set_enabled(pool, &name, true).await? {
+            let Some(cancelled) = apps::set_enabled(pool, &name, true).await? else {
                 bail!("no app named {name:?}");
-            }
+            };
             println!("app {name} enabled");
+            if cancelled > 0 {
+                println!("{cancelled} message(s) queued while it was disabled cancelled");
+            }
         }
         AppCommand::RotateKey { name } => {
             let Some(key) = apps::rotate_key(pool, &name).await? else {

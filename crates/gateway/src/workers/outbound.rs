@@ -14,7 +14,7 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::OutboundConfig;
-use crate::messages::{MESSAGE_COLUMNS, Message, Status};
+use crate::messages::{self, MESSAGE_COLUMNS, Message, Status};
 use crate::metrics as m;
 use crate::modem_ctl::{ModemHandle, error_kind};
 use crate::phone::Masked;
@@ -107,6 +107,9 @@ impl OutboundWorker {
                 if let Err(e) = self.reap_stale().await {
                     tracing::error!(error = %e, "cannot reap stale sends");
                 }
+                if let Err(e) = self.reap_disabled().await {
+                    tracing::error!(error = %e, "cannot cancel messages of disabled apps");
+                }
                 last_reap = Some(Instant::now());
             }
 
@@ -182,17 +185,21 @@ impl OutboundWorker {
         Ok(Step::Attempted { status, retryable })
     }
 
-    /// Moves the oldest due message to `sending` (attempts + 1).
+    /// Moves the oldest due message to `sending` (attempts + 1). Messages of
+    /// a disabled app are never claimed; those without an app are.
     async fn claim(&self) -> sqlx::Result<Option<Message>> {
         sqlx::query_as(&format!(
             "UPDATE messages SET status = 'sending', attempts = attempts + 1,
                                  send_attempted_at = now(), updated_at = now()
              WHERE id = (
-                SELECT id FROM messages
-                WHERE status = 'queued' AND next_attempt_at <= now()
-                ORDER BY next_attempt_at, created_at
+                SELECT m.id FROM messages m
+                WHERE m.status = 'queued' AND m.next_attempt_at <= now()
+                  AND NOT EXISTS (
+                      SELECT 1 FROM apps a WHERE a.id = m.app_id AND NOT a.enabled
+                  )
+                ORDER BY m.next_attempt_at, m.created_at
                 LIMIT 1
-                FOR UPDATE SKIP LOCKED
+                FOR UPDATE OF m SKIP LOCKED
              )
              RETURNING {MESSAGE_COLUMNS}"
         ))
@@ -275,6 +282,19 @@ impl OutboundWorker {
             self.webhook_wake.notify_one();
         }
         Ok(stale.len())
+    }
+
+    /// A message of a disabled app can reach `queued` after the disable
+    /// cancelled the app's queue, for instance a send in progress at that
+    /// moment that is then scheduled for a retry. It is never claimed, and
+    /// moved to `failed` here. Returns the number of messages cancelled.
+    pub async fn reap_disabled(&self) -> sqlx::Result<u64> {
+        let mut conn = self.pool.acquire().await?;
+        let cancelled = messages::cancel_queued_of_disabled_apps(&mut conn, None).await?;
+        if cancelled > 0 {
+            tracing::warn!(cancelled, "queued messages of disabled apps cancelled");
+        }
+        Ok(cancelled)
     }
 }
 
