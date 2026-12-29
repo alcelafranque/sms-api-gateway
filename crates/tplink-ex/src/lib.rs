@@ -53,7 +53,7 @@ mod status;
 
 pub use act::{Act, Operation, ROOT_STACK};
 pub use client::{Client, ClientConfig, Variant};
-pub use error::{Error, ErrorKind, LoginError, Result};
+pub use error::{Error, ErrorKind, HttpError, LoginError, Result};
 pub use sms::{
     EntryLocation, INBOX_PAGE_SIZE, InboxEntry, SendReport, SendStatus, parse_device_time,
 };

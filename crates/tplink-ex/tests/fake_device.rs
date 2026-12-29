@@ -112,6 +112,9 @@ struct Device {
     /// Return code of logins with valid credentials, instead of logging in
     /// (e.g. 71234).
     login_refusal: Option<i64>,
+    /// Close the connection without a reply to the key exchange, the first
+    /// login step.
+    key_exchange_closed: bool,
     /// HTTP requests received.
     requests: u32,
     /// Requests to `/cgi_gdpr` carrying a login signature.
@@ -275,6 +278,7 @@ fn handle(dev: &mut Device, req: &Request) -> Response {
             .is_some_and(|s| sent.contains(&format!("JSESSIONID={}", s.cookie)))
     };
     match (req.method.as_str(), req.path.split('?').next().unwrap()) {
+        ("POST", "/cgi/getGDPRParm") if dev.key_exchange_closed => Response::closed(),
         ("POST", "/cgi/getGDPRParm") => Response::ok(format!(
             "var ee=\"010001\";\nvar nn=\"{NN}\";\nvar seq=\"{SEQ}\";\n$.ret=0;\n"
         )),
@@ -823,6 +827,60 @@ async fn unreachable_device_does_not_hold_back_logins() {
         let err = c.unread_count().await.unwrap_err();
         assert!(matches!(err, Error::Unreachable(_)), "{err:?}");
     }
+}
+
+/// Asserts that nothing in `err` (messages, sources, debug output) tells
+/// where the device at `url` is: neither its address nor a requested path.
+fn assert_no_device_address(err: &Error, url: &str) {
+    let (host, port) = url
+        .strip_prefix("http://")
+        .unwrap()
+        .split_once(':')
+        .unwrap();
+    let mut texts = vec![err.to_string(), err.detailed(), format!("{err:?}")];
+    let mut source = std::error::Error::source(err);
+    while let Some(s) = source {
+        texts.push(s.to_string());
+        texts.push(format!("{s:?}"));
+        source = s.source();
+    }
+    for text in texts {
+        for needle in [host, port, "http://", "/cgi", "getGDPRParm"] {
+            assert!(!text.contains(needle), "{needle:?} in {text:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn transport_errors_do_not_reveal_the_device_address() {
+    // Unreachable device. The cause is kept.
+    let url = unreachable_url().await;
+    let err = client(&url, PASSWORD).unread_count().await.unwrap_err();
+    assert!(matches!(err, Error::Unreachable(_)), "{err:?}");
+    assert!(err.detailed().starts_with("device unreachable: "), "{err}");
+    assert_no_device_address(&err, &url);
+
+    // Connection closed during the login.
+    let mut d = device(SessionMode::Gcm, 0);
+    d.key_exchange_closed = true;
+    let (url, _) = spawn(d).await;
+    let err = client(&url, PASSWORD).unread_count().await.unwrap_err();
+    assert!(
+        matches!(err, Error::Login(LoginError::Transport(_))),
+        "{err:?}"
+    );
+    assert_no_device_address(&err, &url);
+
+    // Connection closed after a send left: the error a message keeps.
+    let mut d = device(SessionMode::Gcm, 0);
+    d.fail_on = Some(("so", "DEV2_LTE_SMS_SENDNEWMSG", Failure::Replaced));
+    let (url, _) = spawn(d).await;
+    let err = client(&url, PASSWORD)
+        .send_sms("+33612345678", "hi")
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::OutcomeUnknown, "{err:?}");
+    assert_no_device_address(&err, &url);
 }
 
 #[tokio::test]

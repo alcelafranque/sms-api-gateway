@@ -14,7 +14,7 @@ use crate::act::{Act, Operation, parse_reply};
 use crate::crypto::{
     RsaPublicKey, SessionCipher, SessionMode, SignaturePadding, credentials_hash, signature_text,
 };
-use crate::error::{Error, LoginError, Result};
+use crate::error::{Error, HttpError, LoginError, Result};
 use crate::sms::ResultSourceCache;
 
 /// Browser-like user agent; some firmwares are picky about unknown clients.
@@ -519,7 +519,9 @@ impl Client {
             .danger_accept_invalid_certs(self.config.accept_invalid_certs)
             .user_agent(USER_AGENT)
             .build()
-            .map_err(|e| Error::InvalidInput(format!("cannot build HTTP client: {e}")))
+            .map_err(|e| {
+                Error::InvalidInput(format!("cannot build HTTP client: {}", HttpError::new(e)))
+            })
     }
 
     async fn try_login(&self, variant: Variant) -> Attempt {
@@ -748,7 +750,7 @@ impl Session {
                     // NE200-Outdoor v1. For a read, that is a session
                     // rejection: log in again and retry. Timeouts and failures
                     // after a reply started stay "outcome unknown".
-                    if act.is_replay_safe() && closed_without_reply(&e) {
+                    if act.is_replay_safe() && e.closed_without_reply() {
                         debug!(oid = act.oid(), error = %e, "connection closed without a reply");
                         return Err(Error::SessionExpired(format!(
                             "connection closed without a reply on {} {}",
@@ -830,18 +832,17 @@ impl Session {
     }
 }
 
-/// Whether a transport error means the device dropped the connection before
-/// sending any reply (as opposed to a timeout, or a failure while reading a
-/// reply that had started).
-fn closed_without_reply(e: &reqwest::Error) -> bool {
-    e.is_request() && !e.is_timeout() && !e.is_connect() && !e.is_body() && !e.is_decode()
-}
-
 /// Why a request got no usable reply.
 enum Transport {
-    Http(reqwest::Error),
+    Http(HttpError),
     /// The reply body exceeds [`MAX_REPLY_BYTES`].
     TooLarge,
+}
+
+impl From<reqwest::Error> for Transport {
+    fn from(e: reqwest::Error) -> Self {
+        Transport::Http(HttpError::new(e))
+    }
 }
 
 /// Reads a reply body, refusing more than [`MAX_REPLY_BYTES`].
@@ -853,7 +854,7 @@ async fn read_body(mut resp: reqwest::Response) -> std::result::Result<String, T
         return Err(Transport::TooLarge);
     }
     let mut body = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(Transport::Http)? {
+    while let Some(chunk) = resp.chunk().await.map_err(Transport::from)? {
         if body.len() + chunk.len() > MAX_REPLY_BYTES {
             return Err(Transport::TooLarge);
         }
@@ -869,7 +870,7 @@ async fn send_with_quirks(
 ) -> std::result::Result<(u16, String), Transport> {
     let mut attempt = 1;
     loop {
-        let resp = build().send().await.map_err(Transport::Http)?;
+        let resp = build().send().await.map_err(Transport::from)?;
         let status = resp.status().as_u16();
         let text = read_body(resp).await?;
         if attempt >= attempts || !is_quirk(status, &text) {

@@ -157,6 +157,11 @@ the message, drives every retry decision:
 Read-only operations (unread count, inbox listing, status) map an unknown
 outcome to `Unavailable`: repeating a read is always safe.
 
+Error messages reach apps, through the `last_error` of messages, webhook
+payloads and `GET /v1/modem`, so the driver keeps the device URL and
+address out of them, causes included (for instance a TLS certificate not
+valid for the device's host name). The URL is logged once at startup.
+
 ## Outbound messages
 
 `POST /v1/messages` validates the request (E.164 normalization, prefix
