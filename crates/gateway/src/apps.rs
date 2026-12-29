@@ -1,11 +1,12 @@
 //! Client applications and their API keys.
 
+use anyhow::{Context, bail};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Utc};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
@@ -69,16 +70,33 @@ pub fn key_matches(app: &App, key: &str) -> bool {
     hash.as_slice().ct_eq(&app.key_hash).into()
 }
 
-pub fn normalize_keywords(keywords: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = keywords
-        .iter()
-        .flat_map(|k| k.split(','))
-        .map(|k| k.trim().to_uppercase())
-        .filter(|k| !k.is_empty())
-        .collect();
+/// Splits comma-separated keywords, upper-cases them and removes
+/// duplicates. Routing compares keywords with the first word of an SMS, so
+/// a keyword containing whitespace is refused: it could never match.
+pub fn normalize_keywords(keywords: &[String]) -> anyhow::Result<Vec<String>> {
+    let mut out = Vec::new();
+    for keyword in keywords.iter().flat_map(|k| k.split(',')).map(str::trim) {
+        if keyword.contains(char::is_whitespace) {
+            bail!(
+                "keyword {keyword:?} contains whitespace: only the first word of an SMS \
+                 is compared with keywords"
+            );
+        }
+        if !keyword.is_empty() {
+            out.push(keyword.to_uppercase());
+        }
+    }
     out.sort();
     out.dedup();
-    out
+    Ok(out)
+}
+
+/// Whether the first word of an SMS can match `keyword` (see
+/// `workers::inbound::keyword_app`).
+fn keyword_can_match(keyword: &str) -> bool {
+    !keyword.is_empty()
+        && !keyword.contains(char::is_whitespace)
+        && keyword.to_uppercase() == keyword
 }
 
 const APP_COLUMNS: &str = "id, name, key_prefix, key_hash, admin, enabled, webhook_url, \
@@ -106,13 +124,99 @@ pub async fn list(pool: &PgPool) -> sqlx::Result<Vec<App>> {
         .await
 }
 
-/// Enabled apps owning at least one inbound keyword.
+/// Enabled apps owning at least one inbound keyword, oldest first: when
+/// several apps own a keyword (which earlier versions allowed), the oldest
+/// one gets the messages.
 pub async fn with_keywords(pool: &PgPool) -> sqlx::Result<Vec<App>> {
     sqlx::query_as(&format!(
-        "SELECT {APP_COLUMNS} FROM apps WHERE enabled AND cardinality(inbound_keywords) > 0"
+        "SELECT {APP_COLUMNS} FROM apps WHERE enabled AND cardinality(inbound_keywords) > 0
+         ORDER BY created_at, id"
     ))
     .fetch_all(pool)
     .await
+}
+
+/// Keywords that do not route as configured, left by earlier versions or
+/// written to the database directly.
+#[derive(Debug, Default)]
+pub struct KeywordIssues {
+    /// Keywords owned by several apps, enabled or not, with the app names
+    /// oldest first: the oldest enabled one gets the messages.
+    pub duplicated: Vec<(String, Vec<String>)>,
+    /// `(keyword, app name)` pairs that no first word of an SMS can match.
+    pub unusable: Vec<(String, String)>,
+}
+
+pub async fn keyword_issues(pool: &PgPool) -> sqlx::Result<KeywordIssues> {
+    let owners: Vec<(String, String)> = sqlx::query_as(
+        "SELECT k.keyword, a.name
+         FROM apps a CROSS JOIN LATERAL unnest(a.inbound_keywords) AS k (keyword)
+         ORDER BY k.keyword, a.created_at, a.id",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut issues = KeywordIssues::default();
+    let mut by_keyword: Vec<(String, Vec<String>)> = Vec::new();
+    for (keyword, app) in owners {
+        if !keyword_can_match(&keyword) {
+            issues.unusable.push((keyword.clone(), app.clone()));
+        }
+        match by_keyword.last_mut() {
+            Some((last, apps)) if *last == keyword => apps.push(app),
+            _ => by_keyword.push((keyword, vec![app])),
+        }
+    }
+    issues.duplicated = by_keyword
+        .into_iter()
+        .filter(|(_, apps)| apps.len() > 1)
+        .collect();
+    Ok(issues)
+}
+
+/// Serializes the commands that set keywords, so that two of them cannot
+/// give the same keyword to two apps. SHARE ROW EXCLUSIVE conflicts with
+/// itself and with writes to `apps`, not with reads nor with the row locks
+/// of foreign key checks: the running gateway keeps authenticating,
+/// routing and storing messages meanwhile.
+async fn lock_keywords(conn: &mut PgConnection) -> anyhow::Result<()> {
+    sqlx::query("SELECT set_config('lock_timeout', '5s', true)")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("LOCK TABLE apps IN SHARE ROW EXCLUSIVE MODE")
+        .execute(&mut *conn)
+        .await
+        .context("cannot lock the apps table to check the keywords")?;
+    Ok(())
+}
+
+/// Refuses `keywords` that an app other than `app_id` owns, enabled or not.
+/// Must run after [`lock_keywords`].
+async fn check_keywords_free(
+    conn: &mut PgConnection,
+    app_id: Uuid,
+    keywords: &[String],
+) -> anyhow::Result<()> {
+    if keywords.is_empty() {
+        return Ok(());
+    }
+    let taken: Vec<(String, String)> = sqlx::query_as(
+        "SELECT DISTINCT ON (k.keyword) k.keyword, a.name
+         FROM apps a CROSS JOIN LATERAL unnest(a.inbound_keywords) AS k (keyword)
+         WHERE a.id <> $1 AND k.keyword = ANY($2)
+         ORDER BY k.keyword, a.created_at, a.id",
+    )
+    .bind(app_id)
+    .bind(keywords)
+    .fetch_all(&mut *conn)
+    .await?;
+    if !taken.is_empty() {
+        let taken: Vec<String> = taken
+            .iter()
+            .map(|(keyword, app)| format!("keyword {keyword:?} is already used by app {app:?}"))
+            .collect();
+        bail!(taken.join("; "));
+    }
+    Ok(())
 }
 
 pub struct CreateApp {
@@ -126,24 +230,31 @@ pub struct CreateApp {
 
 /// Creates an app; returns it with its API key and webhook secret in clear.
 pub async fn create(pool: &PgPool, req: CreateApp) -> anyhow::Result<(App, String)> {
+    let keywords = normalize_keywords(&req.keywords)?;
+    let id = Uuid::now_v7();
     let key = generate_key();
     let secret = req.webhook_url.as_ref().map(|_| generate_webhook_secret());
+    let mut tx = pool.begin().await?;
+    if !keywords.is_empty() {
+        lock_keywords(&mut tx).await?;
+        check_keywords_free(&mut tx, id, &keywords).await?;
+    }
     let app = sqlx::query_as(&format!(
         "INSERT INTO apps (id, name, key_prefix, key_hash, admin, webhook_url, webhook_secret,
                            inbound_keywords, daily_quota)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
          RETURNING {APP_COLUMNS}"
     ))
-    .bind(Uuid::now_v7())
+    .bind(id)
     .bind(&req.name)
     .bind(&key.prefix)
     .bind(&key.hash)
     .bind(req.admin)
     .bind(&req.webhook_url)
     .bind(&secret)
-    .bind(normalize_keywords(&req.keywords))
+    .bind(&keywords)
     .bind(req.daily_quota)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|e| match &e {
         sqlx::Error::Database(db) if db.is_unique_violation() => {
@@ -151,6 +262,7 @@ pub async fn create(pool: &PgPool, req: CreateApp) -> anyhow::Result<(App, Strin
         }
         _ => e.into(),
     })?;
+    tx.commit().await?;
     Ok((app, key.key))
 }
 
@@ -220,7 +332,15 @@ pub async fn update(
     name: &str,
     req: UpdateApp,
 ) -> anyhow::Result<Option<(App, Option<String>)>> {
+    let keywords = req
+        .keywords
+        .as_deref()
+        .map(normalize_keywords)
+        .transpose()?;
     let mut tx = pool.begin().await?;
+    if keywords.as_ref().is_some_and(|k| !k.is_empty()) {
+        lock_keywords(&mut tx).await?;
+    }
     let Some(app): Option<App> = sqlx::query_as(&format!(
         "SELECT {APP_COLUMNS} FROM apps WHERE name = $1 FOR UPDATE"
     ))
@@ -240,10 +360,18 @@ pub async fn update(
         }
         Some(_) => app.webhook_secret.clone(),
     };
-    let keywords = req
-        .keywords
-        .map(|k| normalize_keywords(&k))
-        .unwrap_or(app.inbound_keywords.clone());
+    if let Some(keywords) = &keywords {
+        // The keywords the app already has are not checked again: an update
+        // keeping them works even when an earlier version let another app
+        // own them too.
+        let added: Vec<String> = keywords
+            .iter()
+            .filter(|k| !app.inbound_keywords.contains(k))
+            .cloned()
+            .collect();
+        check_keywords_free(&mut tx, app.id, &added).await?;
+    }
+    let keywords = keywords.unwrap_or(app.inbound_keywords.clone());
     let app = sqlx::query_as(&format!(
         "UPDATE apps SET admin = $2, webhook_url = $3, webhook_secret = $4,
                          inbound_keywords = $5, daily_quota = $6, updated_at = now()
@@ -308,7 +436,8 @@ mod tests {
 
     #[test]
     fn keywords_are_split_uppercased_and_deduplicated() {
-        let keywords = normalize_keywords(&["rdv, Agenda".into(), "RDV".into(), " ".into()]);
+        let keywords =
+            normalize_keywords(&["rdv, Agenda".into(), "RDV".into(), " ".into()]).unwrap();
         assert_eq!(keywords, ["AGENDA", "RDV"]);
     }
 }

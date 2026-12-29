@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use gateway::api::dev::DevModem;
+use gateway::apps::{self, UpdateApp};
 use gateway::config::InboundConfig;
 use gateway::modem_ctl::ModemHandle;
 use gateway::phone::NumberPolicy;
@@ -140,6 +141,55 @@ async fn routes_by_keyword_then_reply_then_default(pool: PgPool) {
     let last = inbound(&pool).await.pop().unwrap();
     assert_eq!((last.2, last.3.as_str()), (None, "none"));
     assert_eq!(deliveries(&pool).await.len(), 4);
+}
+
+#[sqlx::test(migrator = "gateway::db::MIGRATOR")]
+async fn legacy_duplicate_keywords_go_to_the_oldest_app(pool: PgPool) {
+    create_app(&pool, "newer", None, &[], false).await;
+    let (older, _) = create_app(&pool, "older", None, &[], false).await;
+    // Keywords accepted by earlier versions. Each update moves the row, so
+    // that the table order is not the creation order.
+    sqlx::query(
+        "UPDATE apps SET inbound_keywords = CASE name
+             WHEN 'older' THEN ARRAY['PAY', 'PAY NOW'] ELSE ARRAY['PAY'] END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE apps SET created_at = created_at - interval '1 day' WHERE name = 'older'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let (dev, handle) = modem();
+    let poller = poller(&pool, &handle, InboundConfig::default());
+    dev.inject_inbound("+33700000000", "pay 42");
+    poller.poll_once(&mut PollState::default()).await.unwrap();
+    let stored = inbound(&pool).await.pop().unwrap();
+    assert_eq!((stored.2, stored.3.as_str()), (Some(older.id), "keyword"));
+
+    let issues = apps::keyword_issues(&pool).await.unwrap();
+    let s = |v: &str| v.to_string();
+    assert_eq!(
+        issues.duplicated,
+        [(s("PAY"), vec![s("older"), s("newer")])]
+    );
+    assert_eq!(issues.unusable, [(s("PAY NOW"), s("older"))]);
+    // Updates that add no keyword still work on these apps.
+    let keep = UpdateApp {
+        keywords: Some(vec![s("pay")]),
+        admin: Some(true),
+        ..UpdateApp::default()
+    };
+    apps::update(&pool, "newer", keep).await.unwrap().unwrap();
+    let webhook = UpdateApp {
+        webhook_url: Some(Some(s("http://127.0.0.1:9/hook"))),
+        ..UpdateApp::default()
+    };
+    apps::update(&pool, "older", webhook)
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[sqlx::test(migrator = "gateway::db::MIGRATOR")]

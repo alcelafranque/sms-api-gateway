@@ -489,6 +489,25 @@ async fn log_routing_problems(pool: &PgPool, config: &InboundConfig) -> sqlx::Re
             Some(_) => {}
         }
     }
+    let issues = apps::keyword_issues(pool).await?;
+    if !issues.duplicated.is_empty() || !issues.unusable.is_empty() {
+        let duplicated: Vec<String> = issues
+            .duplicated
+            .iter()
+            .map(|(keyword, apps)| format!("{keyword:?} ({})", apps.join(", ")))
+            .collect();
+        let unusable: Vec<String> = issues
+            .unusable
+            .iter()
+            .map(|(keyword, app)| format!("{keyword:?} ({app})"))
+            .collect();
+        tracing::warn!(
+            duplicated = %duplicated.join("; "),
+            unusable = %unusable.join("; "),
+            "inbound keywords owned by several apps go to the oldest enabled one (listed \
+             first), unusable keywords never match: change them with `sms-gateway app update`"
+        );
+    }
     Ok(())
 }
 
@@ -536,7 +555,8 @@ fn replace_nul(s: &str) -> String {
     s.replace('\0', "\u{FFFD}")
 }
 
-/// The app whose keyword is the first word of `text` (case-insensitive).
+/// The app whose keyword is the first word of `text` (case-insensitive),
+/// the first one in `apps` if several own it.
 pub fn keyword_app<'a>(text: &str, apps: &'a [App]) -> Option<&'a App> {
     let first = text.split_whitespace().next()?.to_uppercase();
     apps.iter().find(|a| a.inbound_keywords.contains(&first))

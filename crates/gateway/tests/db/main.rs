@@ -4,6 +4,7 @@
 
 mod api;
 mod inbound;
+mod keywords;
 mod outbound;
 mod retention;
 mod webhooks;

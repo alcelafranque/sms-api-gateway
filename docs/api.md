@@ -88,7 +88,14 @@ it and the previous key stops working immediately. `update` prints a new
 webhook secret when it generates one (`--rotate-webhook-secret`, or a
 webhook URL set on an app that had none). Keywords are case-insensitive
 and stored upper-case; `--keyword` is repeatable and accepts
-comma-separated values. Webhook URLs must be `http` or `https`.
+comma-separated values. Routing compares keywords with the first word of
+an SMS, and a keyword belongs to a single app: `app create` and
+`app update` refuse a keyword containing whitespace, or used by another
+app, enabled or disabled. `app update` only checks the keywords the app
+does not have yet, so that it keeps working on an app that shares a
+keyword with another one since an earlier version (see
+[architecture.md](architecture.md#routing)). Webhook URLs must be `http`
+or `https`.
 
 Each app is limited to a number of messages per 24 hours, the
 [daily quota](#daily-quota): `outbound.daily_quota` (1000 by default),

@@ -411,8 +411,14 @@ most one app, by the first rule that matches:
 1. **Keyword.** The first word of the text, upper-cased, equals one of an
    enabled app's keywords (`RDV tomorrow 10am` goes to the app owning
    `RDV`). Keywords are exact words, not prefixes, and are stored
-   upper-case. Keep them unique across apps: if two apps share a keyword,
-   which one wins is unspecified.
+   upper-case. The CLI refuses a keyword containing whitespace or used by
+   another app, enabled or not; it locks the `apps` table against
+   concurrent writes while it checks, so that two commands cannot give
+   the same keyword to two apps. Earlier versions accepted both: when
+   several apps own a keyword, the oldest enabled one (by creation time,
+   then id) gets the messages, and `serve` logs a warning at start-up
+   naming the keywords owned by several apps or impossible to match,
+   with their apps.
 2. **Reply correlation.** Find the most recent attempt to send to this
    number from an enabled app, within `inbound.reply_window_hours` before
    the inbound SMS arrived (outbound status `sending`, `sent`,
@@ -518,7 +524,7 @@ Client applications.
 | `admin` | May pause/resume the modem, read `/metrics` on the main listener, and use the dev routes. |
 | `enabled` | A disabled app's key is refused (`403`), its queued messages are cancelled, and it receives no webhooks or inbound routing. |
 | `webhook_url`, `webhook_secret` | Webhook target and HMAC secret (stored in clear: it is needed to sign). |
-| `inbound_keywords` | Upper-case keywords for inbound routing. |
+| `inbound_keywords` | Upper-case keywords for inbound routing, single words. The CLI keeps them unique across apps. |
 | `daily_quota` | Messages the app may have accepted over the last 24 hours. `NULL` follows `outbound.daily_quota`, `0` is unlimited. |
 
 ### `messages`
