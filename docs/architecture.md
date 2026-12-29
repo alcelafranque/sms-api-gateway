@@ -443,9 +443,10 @@ most one app, by the first rule that matches:
    because of it.
 
 The rule that matched is stored in `routed_by` (`keyword`, `reply`,
-`default`, or `none`). A message routed to no app is only stored; it is
-not visible through the API, since every API call is scoped to the calling
-app.
+`default`, or `none`). A message routed to no app is only stored: no
+webhook is sent for it, and only admin apps can read it, texts included,
+through `GET /v1/messages/unrouted` (see
+[api.md](api.md#list-unrouted-messages)).
 
 ## Webhooks
 
@@ -528,7 +529,7 @@ Client applications.
 | `name` | Unique, used by the CLI. |
 | `key_prefix` | Public lookup part of the API key (12 hex characters), unique. |
 | `key_hash` | SHA-256 of the full API key. The key itself is never stored. |
-| `admin` | May pause/resume the modem, read `/metrics` on the main listener, and use the dev routes. |
+| `admin` | May list the inbound messages routed to no app, pause/resume the modem, read `/metrics` on the main listener, and use the dev routes. |
 | `enabled` | A disabled app's key is refused (`403`), its queued messages are cancelled, and it receives no webhooks or inbound routing. |
 | `webhook_url`, `webhook_secret` | Webhook target and HMAC secret (stored in clear: it is needed to sign). |
 | `inbound_keywords` | Upper-case keywords for inbound routing, single words. The CLI keeps them unique across apps. |
@@ -559,7 +560,8 @@ Notable indexes: the idempotency key (unique, per app), the inbound dedup
 key (unique, inbound only, excluding released keys), inbound messages
 without a readable time whose key is held (partial), the outbound queue
 (partial, `queued`), stale sends (partial, `sending`), per-app listing
-`(app_id, created_at, id)`, reply correlation by peer and attempt time
+`(app_id, created_at, id)` (also serving the listing of messages without
+an app), reply correlation by peer and attempt time
 on outbound rows, and creation time (all rows, and partial on rows whose
 text is not purged yet, for the retention job).
 

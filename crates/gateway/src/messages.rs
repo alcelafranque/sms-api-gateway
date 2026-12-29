@@ -370,7 +370,18 @@ impl Cursor {
     }
 }
 
+/// Whose messages a listing returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Owner {
+    /// The messages the app sent and the inbound ones routed to it.
+    App(Uuid),
+    /// Inbound messages without an app: routed to none, or whose app was
+    /// deleted.
+    Unrouted,
+}
+
 pub struct ListFilter {
+    pub owner: Owner,
     pub direction: Option<Direction>,
     pub status: Option<Status>,
     pub since: Option<DateTime<Utc>>,
@@ -380,16 +391,18 @@ pub struct ListFilter {
     pub limit: i64,
 }
 
-/// Lists the app's messages; returns the page and the next cursor.
-pub async fn list_for_app(
+/// Lists the messages of `filter.owner`; returns the page and the next
+/// cursor.
+pub async fn list(
     pool: &PgPool,
-    app_id: Uuid,
     filter: &ListFilter,
 ) -> sqlx::Result<(Vec<Message>, Option<String>)> {
-    let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(format!(
-        "SELECT {MESSAGE_COLUMNS} FROM messages WHERE app_id = "
-    ));
-    qb.push_bind(app_id);
+    let mut qb: QueryBuilder<Postgres> =
+        QueryBuilder::new(format!("SELECT {MESSAGE_COLUMNS} FROM messages WHERE "));
+    match filter.owner {
+        Owner::App(app_id) => qb.push("app_id = ").push_bind(app_id),
+        Owner::Unrouted => qb.push("app_id IS NULL AND direction = 'inbound'"),
+    };
     if let Some(direction) = filter.direction {
         qb.push(" AND direction = ").push_bind(direction.as_str());
     }
@@ -413,8 +426,14 @@ pub async fn list_for_app(
             .push_bind(cursor.id)
             .push(")");
     }
-    qb.push(format!(" ORDER BY created_at {dir}, id {dir} LIMIT "))
-        .push_bind(filter.limit + 1);
+    // `app_id` is the same on every row. Sorting on it too lets the
+    // `(app_id, created_at, id)` index return the rows in order for
+    // `app_id IS NULL`, which PostgreSQL does not treat as a constant the
+    // way it does `app_id = $1`.
+    qb.push(format!(
+        " ORDER BY app_id {dir}, created_at {dir}, id {dir} LIMIT "
+    ))
+    .push_bind(filter.limit + 1);
     let mut rows: Vec<Message> = qb.build_query_as().fetch_all(pool).await?;
     let next = if rows.len() as i64 > filter.limit {
         rows.truncate(filter.limit as usize);

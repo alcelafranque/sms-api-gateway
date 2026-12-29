@@ -37,7 +37,7 @@ enum AppCommand {
     /// Create an app and print its API key (shown only once).
     Create {
         name: String,
-        /// Allow modem control (pause/resume), metrics and dev routes.
+        /// Allow modem control (pause/resume), metrics, dev routes and reading unrouted SMS.
         #[arg(long)]
         admin: bool,
         /// URL receiving the app's webhooks; a signing secret is generated.

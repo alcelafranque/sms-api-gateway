@@ -160,7 +160,8 @@ for a Python example.
 
 Inbound SMS are routed to the app owning the first word as a keyword
 (`--keyword PAY`), else to the app that last sent an SMS to that number
-within 72 hours, else to `inbound.default_app`.
+within 72 hours, else to `inbound.default_app`. Admin apps can list those
+routed to no app with `GET /v1/messages/unrouted`.
 
 ## Configuration
 
@@ -219,7 +220,8 @@ needed. See [CONTRIBUTING.md](CONTRIBUTING.md).
   and never expose its web UI.
 - The device password, the database URL and the webhook secrets (stored in
   clear in the database, since they are needed to sign) are sensitive. API
-  keys are stored as SHA-256 hashes and shown once.
+  keys are stored as SHA-256 hashes and shown once. Admin keys can also
+  read the inbound SMS routed to no app.
 - The API speaks plain HTTP: put it behind a TLS reverse proxy when it
   crosses an untrusted network. The dedicated metrics listener is
   unauthenticated.
