@@ -224,6 +224,10 @@ spec:
 
 Add a Service for ports `http` and `metrics`, a `PodMonitor` or
 `ServiceMonitor` on `metrics`, and an `HTTPRoute` (Envoy Gateway) to `http`.
+Envoy keeps idle upstream connections for an hour by default, while the
+gateway closes them after `server.header_timeout_secs` (30 s): set a
+shorter upstream idle timeout, with a `BackendTrafficPolicy` targeting the
+route (see [configuration](configuration.md#server)).
 The dedicated metrics listener is unauthenticated: do not route it outside
 the cluster. Without `metrics.listen`, `/metrics` is served on the main port
 to admin apps only.

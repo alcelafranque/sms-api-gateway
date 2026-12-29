@@ -17,7 +17,7 @@ use crate::phone::NumberPolicy;
 use crate::webhooks::Dispatcher;
 use crate::workers::inbound::InboundPoller;
 use crate::workers::outbound::OutboundWorker;
-use crate::{db, metrics, workers};
+use crate::{db, http_server, metrics, workers};
 
 pub async fn serve(config: Config) -> anyhow::Result<()> {
     let prometheus = metrics::install()?;
@@ -129,25 +129,26 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
         outbound_wake,
     };
 
+    let header_timeout = Duration::from_secs(config.server.header_timeout_secs);
     let mut servers = JoinSet::new();
     if let Some((addr, metrics_listener)) = metrics_listener {
         tracing::info!(%addr, "metrics listening");
         let router = api::metrics_router(state.clone());
-        let token = shutdown.clone();
-        servers.spawn(async move {
-            axum::serve(metrics_listener, router)
-                .with_graceful_shutdown(token.cancelled_owned())
-                .await
-        });
+        servers.spawn(http_server::serve(
+            metrics_listener,
+            router,
+            header_timeout,
+            shutdown.clone(),
+        ));
     }
     tracing::info!(%addr, "API listening");
     let router = api::router(state, config.metrics.listen.is_none());
-    let token = shutdown.clone();
-    servers.spawn(async move {
-        axum::serve(listener, router)
-            .with_graceful_shutdown(token.cancelled_owned())
-            .await
-    });
+    servers.spawn(http_server::serve(
+        listener,
+        router,
+        header_timeout,
+        shutdown.clone(),
+    ));
 
     tokio::select! {
         _ = shutdown_signal() => tracing::info!("shutdown requested"),

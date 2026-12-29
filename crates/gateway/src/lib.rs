@@ -6,6 +6,7 @@ pub mod api;
 pub mod apps;
 pub mod config;
 pub mod db;
+pub mod http_server;
 pub mod messages;
 pub mod metrics;
 pub mod modem_ctl;
