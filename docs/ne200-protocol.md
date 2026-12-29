@@ -165,6 +165,10 @@ AES-encrypted reply, base64 encoded.
 Logout is the act `cgi /cgi/logout` (`{"data":{"stack":...,"pstack":...},
 "operation":"cgi","oid":"/cgi/logout"}`).
 
+The driver does not repeat a refused login (`71233` or any other non-zero
+`$.ret`) right away: requests fail without contacting the device for 60 s,
+then for twice as long after each consecutive refusal, up to 30 minutes.
+
 ### Wrong variant
 
 On the NE200 (a CBC firmware), a login sealed with GCM gets a reply **with
@@ -442,6 +446,7 @@ Seen in the web UI but not used by the driver:
 ## Open questions
 
 - Idle timeout of a session.
+- Whether repeated failed logins lock the account, and for how long.
 - Whether `sendResult` can still show the previous result right after the
   `so`, and whether a busy modem goes through `3` before reporting `2`.
 - Capacity of the inbox (new SMS are lost once it is full), and of the

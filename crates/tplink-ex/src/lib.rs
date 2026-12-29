@@ -34,7 +34,9 @@
 //! been executed by the device. The client re-logs in transparently once
 //! when the device rejects the session *before* executing a request, and
 //! never re-sends a non-idempotent act (SMS submission, delete) whose
-//! outcome is unknown.
+//! outcome is unknown. After a login refused by the device, it does not log
+//! in again on its own before a delay (see [`ClientConfig::login_backoff`]),
+//! so that a wrong password is not tried again at every request.
 //!
 //! # Logging
 //!

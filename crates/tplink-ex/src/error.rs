@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use crate::Variant;
 use crate::crypto::CryptoError;
 
@@ -49,6 +51,23 @@ pub enum LoginError {
     /// Unexpected HTTP status during the login steps.
     #[error("HTTP {status} from {step}")]
     Status { step: &'static str, status: u16 },
+    /// The device refused a previous login ([`LoginError::BadCredentials`]
+    /// or [`LoginError::Refused`]), and the client does not log in again on
+    /// its own before a delay has elapsed: logging in at every request with
+    /// a wrong password could lock the account (see
+    /// [`ClientConfig::login_backoff`](crate::ClientConfig::login_backoff)).
+    /// Nothing was sent to the device.
+    #[error(
+        "previous login refused, not retrying for {} s",
+        .retry_in.as_millis().div_ceil(1000)
+    )]
+    Backoff {
+        /// The refusal that started the delay.
+        #[source]
+        refusal: Box<LoginError>,
+        /// Time left before the client logs in again.
+        retry_in: Duration,
+    },
 }
 
 /// Errors returned by [`Client`](crate::Client).

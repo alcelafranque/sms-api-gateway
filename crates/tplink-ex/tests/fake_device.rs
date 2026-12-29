@@ -109,6 +109,11 @@ struct Device {
     sms_cfg_read_only: bool,
     /// `/js/tpEncrypt.js`, when served.
     encrypt_js: Option<&'static str>,
+    /// Return code of logins with valid credentials, instead of logging in
+    /// (e.g. 71234).
+    login_refusal: Option<i64>,
+    /// HTTP requests received.
+    requests: u32,
     /// Requests to `/cgi_gdpr` carrying a login signature.
     login_requests: u32,
     /// Login replies sent without status line nor headers.
@@ -262,6 +267,7 @@ async fn serve(mut stream: TcpStream, state: Shared) {
 }
 
 fn handle(dev: &mut Device, req: &Request) -> Response {
+    dev.requests += 1;
     let cookie_ok = || {
         let sent = req.header("Cookie").unwrap_or_default();
         dev.session
@@ -379,6 +385,9 @@ fn gdpr(dev: &mut Device, req: &Request, cookie_ok: bool) -> Response {
         };
         if !hash_ok || decode("UserName") != USER || decode("Passwd") != PASSWORD {
             return Response::ok(seal(&cipher, "$.ret=71233;\n"));
+        }
+        if let Some(code) = dev.login_refusal {
+            return Response::ok(seal(&cipher, &format!("$.ret={code};\n")));
         }
         let n = dev.logins_ok;
         dev.logins_ok += 1;
@@ -699,6 +708,121 @@ async fn wrong_password_costs_a_single_credential_check() {
     assert_eq!(err.kind(), ErrorKind::NotExecuted);
     let d = dev.lock().unwrap();
     assert_eq!((d.login_requests, d.credential_checks), (1, 1));
+}
+
+/// Time left before the client logs in again, from the error of a call
+/// held back after a refused login.
+fn held_back_for(err: &Error) -> Duration {
+    match err {
+        Error::Login(LoginError::Backoff { retry_in, .. }) => *retry_in,
+        other => panic!("not held back: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn refused_logins_are_retried_after_a_doubling_delay() {
+    let (url, dev) = spawn(device(SessionMode::Gcm, 0)).await;
+    let mut cfg = client(&url, "wrong").config().clone();
+    cfg.login_backoff_max = Duration::from_secs(150);
+    let mut c = Client::new(cfg).unwrap();
+    for (refusals, delay) in [(1, 60), (2, 120), (3, 150), (4, 150)] {
+        let err = c.unread_count().await.unwrap_err();
+        assert!(
+            matches!(err, Error::Login(LoginError::BadCredentials)),
+            "{err:?}"
+        );
+        let requests = {
+            let d = dev.lock().unwrap();
+            assert_eq!(d.credential_checks, refusals);
+            d.requests
+        };
+        // The clock only moves when told to, and nothing below waits for
+        // the device: calls held back fail at once.
+        tokio::time::pause();
+        let delay = Duration::from_secs(delay);
+        let margin = Duration::from_secs(10);
+        let err = c.unread_count().await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotExecuted);
+        let detailed = err.detailed();
+        assert!(
+            detailed.contains("not retrying for")
+                && detailed.contains("wrong username or password"),
+            "{detailed}"
+        );
+        let left = held_back_for(&err);
+        assert!(left <= delay && left > delay - margin, "{left:?}");
+        tokio::time::advance(delay - margin).await;
+        held_back_for(&c.inbox().await.unwrap_err());
+        held_back_for(&c.send_sms("+33612345678", "hi").await.unwrap_err());
+        assert_eq!(dev.lock().unwrap().requests, requests);
+        tokio::time::advance(margin).await;
+        tokio::time::resume();
+    }
+    let err = c.unread_count().await.unwrap_err();
+    assert!(
+        matches!(err, Error::Login(LoginError::BadCredentials)),
+        "{err:?}"
+    );
+    let d = dev.lock().unwrap();
+    assert_eq!((d.credential_checks, d.logins_ok), (5, 0));
+    assert!(d.sent.is_empty());
+}
+
+#[tokio::test]
+async fn explicit_login_success_and_logout_end_the_delay() {
+    let mut d = device(SessionMode::Gcm, 0);
+    d.login_refusal = Some(71234);
+    let (url, dev) = spawn(d).await;
+    let mut c = client(&url, PASSWORD);
+    let err = c.unread_count().await.unwrap_err();
+    assert!(
+        matches!(err, Error::Login(LoginError::Refused(71234))),
+        "{err:?}"
+    );
+    assert!(held_back_for(&c.unread_count().await.unwrap_err()) <= Duration::from_secs(60));
+    // An explicit login always reaches the device; a refusal doubles the
+    // delay.
+    let err = c.login().await.unwrap_err();
+    assert!(
+        matches!(err, Error::Login(LoginError::Refused(71234))),
+        "{err:?}"
+    );
+    assert!(held_back_for(&c.unread_count().await.unwrap_err()) > Duration::from_secs(60));
+    // A successful login resets it.
+    dev.lock().unwrap().login_refusal = None;
+    c.login().await.unwrap();
+    dev.lock().unwrap().login_refusal = Some(71234);
+    c.drop_session();
+    c.unread_count().await.unwrap_err();
+    assert!(held_back_for(&c.unread_count().await.unwrap_err()) <= Duration::from_secs(60));
+    assert_eq!(dev.lock().unwrap().credential_checks, 4);
+
+    // Logging out, which a pause of the gateway does, ends the delay even
+    // without a session: the next request logs in at once.
+    dev.lock().unwrap().login_refusal = None;
+    held_back_for(&c.unread_count().await.unwrap_err());
+    let requests = dev.lock().unwrap().requests;
+    c.logout().await.unwrap();
+    assert_eq!(dev.lock().unwrap().requests, requests);
+    assert_eq!(c.unread_count().await.unwrap(), 0);
+    let d = dev.lock().unwrap();
+    assert_eq!((d.credential_checks, d.logins_ok), (5, 2));
+}
+
+/// A URL where nothing listens: connections are refused.
+async fn unreachable_url() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    format!("http://{}", listener.local_addr().unwrap())
+}
+
+#[tokio::test]
+async fn unreachable_device_does_not_hold_back_logins() {
+    let mut c = client(&unreachable_url().await, PASSWORD);
+    // Each call tries again: only a refusal by the device holds logins back.
+    for _ in 0..2 {
+        let err = c.unread_count().await.unwrap_err();
+        assert!(matches!(err, Error::Unreachable(_)), "{err:?}");
+    }
 }
 
 #[tokio::test]

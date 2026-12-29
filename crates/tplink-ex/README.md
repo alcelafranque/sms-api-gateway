@@ -9,8 +9,9 @@ It provides:
 - the session crypto: AES-128-CBC or AES-128-GCM session keys, signatures
   with raw or OAEP RSA under the device's 512-bit key, and automatic
   detection of the variant;
-- login, `TokenID`/cookie handling, and a transparent re-login when the
-  device drops the session;
+- login, `TokenID`/cookie handling, a transparent re-login when the
+  device drops the session, and a growing delay before logging in again
+  after a refused login;
 - a generic `act` API (`go`/`gl`/`so`/`do`/...) plus typed helpers:
   sending SMS with send-result polling, inbox listing, mark-as-read,
   delete, LTE status, the "save sent messages" setting (optionally kept
