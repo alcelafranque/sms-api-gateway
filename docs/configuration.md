@@ -183,7 +183,7 @@ goes back to it.
 | `full_scan_interval_secs` | `600` | Full inbox scan even when the device reports no unread message. |
 | `delete_after_ingest` | `true` | Delete messages from the device once stored. The device inbox is small and new SMS are lost when it is full. |
 | `reply_window_hours` | `72` | Reply correlation: an inbound SMS matching no keyword goes to the app that last sent to the same number within this window. `0` disables reply correlation. |
-| `default_app` | unset | Name of the app receiving inbound SMS that match no keyword nor reply. Unset: such messages are only stored. |
+| `default_app` | unset | Name of the app receiving inbound SMS that match no keyword nor reply. Unset: such messages are only stored. They are also only stored while no app has this name or the app is disabled: the gateway then logs a warning at start-up, without refusing to start, and at each scan that stores such a message. |
 
 ### `[validation]`
 

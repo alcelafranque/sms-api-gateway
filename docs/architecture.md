@@ -423,7 +423,11 @@ most one app, by the first rule that matches:
    is ineligible, including one in the same second when the device reports
    whole seconds. A missing, ambiguous or future reception time skips this
    rule.
-3. **Default.** `inbound.default_app`, if set and enabled.
+3. **Default.** `inbound.default_app`, if set and enabled. A name that
+   matches no app, or a disabled app, is reported by a warning at
+   start-up (the gateway still starts: the app may be created later)
+   and by a warning at each scan that stores a message without an app
+   because of it.
 
 The rule that matched is stored in `routed_by` (`keyword`, `reply`,
 `default`, or `none`). A message routed to no app is only stored; it is
