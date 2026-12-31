@@ -37,7 +37,7 @@ retries only when they are safe, and inbound polling with deduplication.
 
 ## Status and compatibility
 
-Version 0.2: usable, but the API may still change before 1.0. The device
+Version 0.3: usable, but the API may still change before 1.0. The device
 protocol is unofficial, so a firmware update can break it.
 
 | Device | Status |
