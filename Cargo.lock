@@ -922,6 +922,8 @@ dependencies = [
  "figment",
  "hex",
  "hmac",
+ "hyper",
+ "hyper-util",
  "metrics",
  "metrics-exporter-prometheus",
  "modem",

@@ -7,13 +7,14 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use reqwest::header::{ACCEPT, REFERER};
 use serde_json::Value;
+use tokio::time::Instant;
 use tracing::{debug, info, trace, warn};
 
 use crate::act::{Act, Operation, parse_reply};
 use crate::crypto::{
     RsaPublicKey, SessionCipher, SessionMode, SignaturePadding, credentials_hash, signature_text,
 };
-use crate::error::{Error, LoginError, Result};
+use crate::error::{Error, HttpError, LoginError, Result};
 use crate::sms::ResultSourceCache;
 
 /// Browser-like user agent; some firmwares are picky about unknown clients.
@@ -119,6 +120,15 @@ pub struct ClientConfig {
     /// when it differs. Best effort: problems are logged, never returned,
     /// and sends never trigger the check.
     pub save_sent_messages: Option<bool>,
+    /// After a login refused by the device (wrong credentials or another
+    /// refusal code), the logins a request would make fail at once with
+    /// [`LoginError::Backoff`], without contacting the device, until this
+    /// delay has elapsed. It doubles at each consecutive refusal, up to
+    /// `login_backoff_max`; a successful login or [`Client::logout`] resets
+    /// it. [`Client::login`] always contacts the device. Zero disables it.
+    pub login_backoff: Duration,
+    /// Upper bound of the delay between two logins after refusals.
+    pub login_backoff_max: Duration,
 }
 
 impl ClientConfig {
@@ -138,6 +148,8 @@ impl ClientConfig {
             send_result_timeout: Duration::from_secs(20),
             send_result_interval: Duration::from_millis(500),
             save_sent_messages: None,
+            login_backoff: Duration::from_secs(60),
+            login_backoff_max: Duration::from_secs(30 * 60),
         }
     }
 }
@@ -155,6 +167,8 @@ impl fmt::Debug for ClientConfig {
             .field("send_result_timeout", &self.send_result_timeout)
             .field("send_result_interval", &self.send_result_interval)
             .field("save_sent_messages", &self.save_sent_messages)
+            .field("login_backoff", &self.login_backoff)
+            .field("login_backoff_max", &self.login_backoff_max)
             .finish()
     }
 }
@@ -174,6 +188,42 @@ pub struct Client {
     /// Whether a failure to apply the session settings was logged as a
     /// warning already (later ones are logged at debug level).
     pub(crate) settings_warned: bool,
+    /// Set while implicit logins are held back after a refused one.
+    login_backoff: Option<LoginBackoff>,
+}
+
+/// Implicit logins held back after the device refused a login.
+struct LoginBackoff {
+    refusal: Refusal,
+    /// When the device refused the login. Monotonic, unaffected by changes
+    /// of the system clock, and controllable in tests (paused Tokio clock).
+    refused_at: Instant,
+    /// How long logins are held back after `refused_at`.
+    delay: Duration,
+}
+
+/// A login refused by the device, as opposed to a failure to talk to it.
+#[derive(Clone, Copy)]
+enum Refusal {
+    BadCredentials,
+    Code(i64),
+}
+
+impl Refusal {
+    fn of(e: &Error) -> Option<Self> {
+        match e {
+            Error::Login(LoginError::BadCredentials) => Some(Refusal::BadCredentials),
+            Error::Login(LoginError::Refused(code)) => Some(Refusal::Code(*code)),
+            _ => None,
+        }
+    }
+
+    fn error(self) -> LoginError {
+        match self {
+            Refusal::BadCredentials => LoginError::BadCredentials,
+            Refusal::Code(code) => LoginError::Refused(code),
+        }
+    }
 }
 
 impl fmt::Debug for Client {
@@ -247,6 +297,7 @@ impl Client {
             detected,
             session: None,
             settings_warned: false,
+            login_backoff: None,
         })
     }
 
@@ -279,6 +330,10 @@ impl Client {
     /// it did not understand the request and therefore cannot have checked
     /// the credentials. Any decryptable answer (including "wrong password")
     /// ends the probe, so a bad password costs a single failed attempt.
+    ///
+    /// Always contacts the device, even while the logins made by requests
+    /// are held back after a refusal (see [`ClientConfig::login_backoff`]).
+    /// A refusal extends that delay, a success ends it.
     pub async fn login(&mut self) -> Result<Variant> {
         self.session = None;
         let candidates = self.candidates().await;
@@ -293,12 +348,16 @@ impl Client {
                     info!(base = %self.base, %variant, "logged in to device");
                     self.detected = Some(variant);
                     self.session = Some(*session);
+                    self.login_backoff = None;
                     return Ok(variant);
                 }
                 Attempt::Mismatch(why) => {
                     debug!(%variant, reason = %why, "login reply not understood, variant mismatch");
                 }
-                Attempt::Fatal(e) => return Err(e),
+                Attempt::Fatal(e) => {
+                    self.hold_back_logins(&e);
+                    return Err(e);
+                }
             }
         }
         warn!(base = %self.base, ?tried, "no cipher variant matched the device");
@@ -306,8 +365,10 @@ impl Client {
     }
 
     /// Logs out (so that a human can use the web UI). No-op without a
-    /// session. The next request logs in again.
+    /// session. The next request logs in again, at once: logging out also
+    /// ends the delay that holds logins back after a refusal.
     pub async fn logout(&mut self) -> Result<()> {
+        self.login_backoff = None;
         let Some(mut session) = self.session.take() else {
             return Ok(());
         };
@@ -345,9 +406,54 @@ impl Client {
     pub(crate) async fn ensure_session(&mut self) -> Result<&mut Session> {
         self.discard_poisoned();
         if self.session.is_none() {
+            self.check_login_backoff()?;
             self.login().await?;
         }
         Ok(self.session.as_mut().expect("session just opened"))
+    }
+
+    /// Fails while logins are held back after a refusal.
+    fn check_login_backoff(&self) -> Result<()> {
+        let Some(backoff) = &self.login_backoff else {
+            return Ok(());
+        };
+        let retry_in = backoff.delay.saturating_sub(backoff.refused_at.elapsed());
+        if retry_in.is_zero() {
+            return Ok(());
+        }
+        debug!(?retry_in, "login held back after a refusal");
+        Err(LoginError::Backoff {
+            refusal: Box::new(backoff.refusal.error()),
+            retry_in,
+        }
+        .into())
+    }
+
+    /// After a login refused by the device, holds back the logins made by
+    /// requests for a delay that doubles at each consecutive refusal.
+    fn hold_back_logins(&mut self, e: &Error) {
+        let Some(refusal) = Refusal::of(e) else {
+            return;
+        };
+        let delay = match &self.login_backoff {
+            Some(previous) => previous.delay.saturating_mul(2),
+            None => self.config.login_backoff,
+        }
+        .min(self.config.login_backoff_max);
+        if delay.is_zero() {
+            return;
+        }
+        warn!(
+            base = %self.base,
+            error = %refusal.error(),
+            retry_in_secs = delay.as_secs(),
+            "device refused the login, not logging in again before the delay"
+        );
+        self.login_backoff = Some(LoginBackoff {
+            refusal,
+            refused_at: Instant::now(),
+            delay,
+        });
     }
 
     async fn candidates(&self) -> Vec<Variant> {
@@ -413,7 +519,9 @@ impl Client {
             .danger_accept_invalid_certs(self.config.accept_invalid_certs)
             .user_agent(USER_AGENT)
             .build()
-            .map_err(|e| Error::InvalidInput(format!("cannot build HTTP client: {e}")))
+            .map_err(|e| {
+                Error::InvalidInput(format!("cannot build HTTP client: {}", HttpError::new(e)))
+            })
     }
 
     async fn try_login(&self, variant: Variant) -> Attempt {
@@ -642,7 +750,7 @@ impl Session {
                     // NE200-Outdoor v1. For a read, that is a session
                     // rejection: log in again and retry. Timeouts and failures
                     // after a reply started stay "outcome unknown".
-                    if act.is_replay_safe() && closed_without_reply(&e) {
+                    if act.is_replay_safe() && e.closed_without_reply() {
                         debug!(oid = act.oid(), error = %e, "connection closed without a reply");
                         return Err(Error::SessionExpired(format!(
                             "connection closed without a reply on {} {}",
@@ -724,18 +832,17 @@ impl Session {
     }
 }
 
-/// Whether a transport error means the device dropped the connection before
-/// sending any reply (as opposed to a timeout, or a failure while reading a
-/// reply that had started).
-fn closed_without_reply(e: &reqwest::Error) -> bool {
-    e.is_request() && !e.is_timeout() && !e.is_connect() && !e.is_body() && !e.is_decode()
-}
-
 /// Why a request got no usable reply.
 enum Transport {
-    Http(reqwest::Error),
+    Http(HttpError),
     /// The reply body exceeds [`MAX_REPLY_BYTES`].
     TooLarge,
+}
+
+impl From<reqwest::Error> for Transport {
+    fn from(e: reqwest::Error) -> Self {
+        Transport::Http(HttpError::new(e))
+    }
 }
 
 /// Reads a reply body, refusing more than [`MAX_REPLY_BYTES`].
@@ -747,7 +854,7 @@ async fn read_body(mut resp: reqwest::Response) -> std::result::Result<String, T
         return Err(Transport::TooLarge);
     }
     let mut body = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(Transport::Http)? {
+    while let Some(chunk) = resp.chunk().await.map_err(Transport::from)? {
         if body.len() + chunk.len() > MAX_REPLY_BYTES {
             return Err(Transport::TooLarge);
         }
@@ -763,7 +870,7 @@ async fn send_with_quirks(
 ) -> std::result::Result<(u16, String), Transport> {
     let mut attempt = 1;
     loop {
-        let resp = build().send().await.map_err(Transport::Http)?;
+        let resp = build().send().await.map_err(Transport::from)?;
         let status = resp.status().as_u16();
         let text = read_body(resp).await?;
         if attempt >= attempts || !is_quirk(status, &text) {

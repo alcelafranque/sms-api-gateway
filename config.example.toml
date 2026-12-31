@@ -12,6 +12,9 @@
 [server]
 listen = "0.0.0.0:8080"
 request_timeout_secs = 30
+# Time a client has to send the headers of a request before its connection
+# is closed, also between two requests on a kept-alive connection.
+header_timeout_secs = 30
 body_limit_bytes = 65536
 # Swagger UI at /docs (the OpenAPI document is always at /openapi.json).
 swagger_ui = true

@@ -83,6 +83,14 @@ Inside the gateway, `serve` starts these tasks:
 | Stats | `workers` | Publishes queue depth gauges every 15 s. |
 | Retention job | `workers` | Purges old texts, messages and webhook deliveries. |
 
+None of these tasks is expected to end before shutdown. If one does, by
+panicking or returning, `serve` logs it at `error` level with its name,
+shuts the others down as on `SIGTERM` (within
+`server.shutdown_timeout_secs`), and returns an error: the process exits
+with a non-zero status and the container runtime restarts it, instead of
+answering `/healthz` while, for instance, no SMS is sent any more. A
+requested shutdown (`SIGTERM`, Ctrl-C) exits with status 0.
+
 Every piece of state lives in PostgreSQL, apart from the in-memory session
 health and the cached radio status. The gateway can be restarted at any
 time; see below for what happens to a send interrupted by a crash.
@@ -116,6 +124,20 @@ and logs in again once, transparently, when the device rejects the session
 encrypted with the session key). It never re-sends a non-idempotent act (SMS
 submission, delete) whose outcome is unknown.
 
+When the device refuses a login (wrong password, or another refusal code),
+the client holds back the logins that the next device calls would make:
+for 60 s, then twice as long after each consecutive refusal, up to 30
+minutes. Meanwhile, these calls fail at once with `Unavailable` (`login
+failed: previous login refused, not retrying for N s: ...`) without
+contacting the device, so that a wrong password is not tried again at every
+poll, which could lock the device account. Each refusal is logged once, as
+a warning with the next delay. A successful login ends the delay, and so
+does a [pause](#pause): once the cause is fixed on the device (password
+changed back, account unlocked), pausing and resuming the modem makes the
+gateway log in at once. A restart, needed to change the configured
+password, starts without delay. Transport failures (device unreachable,
+timeouts) do not hold logins back.
+
 The device can keep a copy of every SMS it sends in a sent box that nothing
 empties. The gateway stores sent messages itself, so unless
 `modem.tplink.keep_sent_messages` is set, the client turns that setting
@@ -135,13 +157,18 @@ the message, drives every retry decision:
 
 | Kind | Meaning | Examples with the TP-Link backend |
 |---|---|---|
-| `Unavailable` | Nothing was executed; retrying is safe. | Device unreachable, login failed (including a wrong password), session rejected twice, pre-send session check failed, device modem busy (`sendResult` 2 for this send). |
+| `Unavailable` | Nothing was executed; retrying is safe. | Device unreachable, login failed (including a wrong password) or held back after a refused one, session rejected twice, pre-send session check failed, device modem busy (`sendResult` 2 for this send). |
 | `Unknown` | The request may have been executed. | Transport error or timeout after the send request left, HTTP 5xx or an unreadable reply to the send act, gateway safety timeout during a send. |
 | `Rejected` | The device refused the request; retrying will not help. | `errorcode` on the send act, `sendResult` 0 (failed). |
 | `Protocol` | The device answered something the driver does not understand. | Unexpected HTTP status, malformed JSON. |
 
 Read-only operations (unread count, inbox listing, status) map an unknown
 outcome to `Unavailable`: repeating a read is always safe.
+
+Error messages reach apps, through the `last_error` of messages, webhook
+payloads and `GET /v1/modem`, so the driver keeps the device URL and
+address out of them, causes included (for instance a TLS certificate not
+valid for the device's host name). The URL is logged once at startup.
 
 ## Outbound messages
 
@@ -474,8 +501,9 @@ still reports ready. Inbound SMS accumulate in the device inbox, so keep
 pauses short. The pause is stored in `gateway_settings` (key
 `modem_pause`) and survives restarts. `?duration_secs=N` makes it expire on
 its own; otherwise `POST /v1/modem/resume` ends it. The next device call
-logs in again, and the first inbox poll scans the whole inbox, since
-messages may have been deleted through the web UI.
+logs in again, at once even after a refused login, and the first inbox poll
+scans the whole inbox, since messages may have been deleted through the web
+UI.
 
 ## Retention
 

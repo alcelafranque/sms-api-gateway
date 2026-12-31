@@ -109,6 +109,14 @@ struct Device {
     sms_cfg_read_only: bool,
     /// `/js/tpEncrypt.js`, when served.
     encrypt_js: Option<&'static str>,
+    /// Return code of logins with valid credentials, instead of logging in
+    /// (e.g. 71234).
+    login_refusal: Option<i64>,
+    /// Close the connection without a reply to the key exchange, the first
+    /// login step.
+    key_exchange_closed: bool,
+    /// HTTP requests received.
+    requests: u32,
     /// Requests to `/cgi_gdpr` carrying a login signature.
     login_requests: u32,
     /// Login replies sent without status line nor headers.
@@ -262,6 +270,7 @@ async fn serve(mut stream: TcpStream, state: Shared) {
 }
 
 fn handle(dev: &mut Device, req: &Request) -> Response {
+    dev.requests += 1;
     let cookie_ok = || {
         let sent = req.header("Cookie").unwrap_or_default();
         dev.session
@@ -269,6 +278,7 @@ fn handle(dev: &mut Device, req: &Request) -> Response {
             .is_some_and(|s| sent.contains(&format!("JSESSIONID={}", s.cookie)))
     };
     match (req.method.as_str(), req.path.split('?').next().unwrap()) {
+        ("POST", "/cgi/getGDPRParm") if dev.key_exchange_closed => Response::closed(),
         ("POST", "/cgi/getGDPRParm") => Response::ok(format!(
             "var ee=\"010001\";\nvar nn=\"{NN}\";\nvar seq=\"{SEQ}\";\n$.ret=0;\n"
         )),
@@ -379,6 +389,9 @@ fn gdpr(dev: &mut Device, req: &Request, cookie_ok: bool) -> Response {
         };
         if !hash_ok || decode("UserName") != USER || decode("Passwd") != PASSWORD {
             return Response::ok(seal(&cipher, "$.ret=71233;\n"));
+        }
+        if let Some(code) = dev.login_refusal {
+            return Response::ok(seal(&cipher, &format!("$.ret={code};\n")));
         }
         let n = dev.logins_ok;
         dev.logins_ok += 1;
@@ -699,6 +712,175 @@ async fn wrong_password_costs_a_single_credential_check() {
     assert_eq!(err.kind(), ErrorKind::NotExecuted);
     let d = dev.lock().unwrap();
     assert_eq!((d.login_requests, d.credential_checks), (1, 1));
+}
+
+/// Time left before the client logs in again, from the error of a call
+/// held back after a refused login.
+fn held_back_for(err: &Error) -> Duration {
+    match err {
+        Error::Login(LoginError::Backoff { retry_in, .. }) => *retry_in,
+        other => panic!("not held back: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn refused_logins_are_retried_after_a_doubling_delay() {
+    let (url, dev) = spawn(device(SessionMode::Gcm, 0)).await;
+    let mut cfg = client(&url, "wrong").config().clone();
+    cfg.login_backoff_max = Duration::from_secs(150);
+    let mut c = Client::new(cfg).unwrap();
+    for (refusals, delay) in [(1, 60), (2, 120), (3, 150), (4, 150)] {
+        let err = c.unread_count().await.unwrap_err();
+        assert!(
+            matches!(err, Error::Login(LoginError::BadCredentials)),
+            "{err:?}"
+        );
+        let requests = {
+            let d = dev.lock().unwrap();
+            assert_eq!(d.credential_checks, refusals);
+            d.requests
+        };
+        // The clock only moves when told to, and nothing below waits for
+        // the device: calls held back fail at once.
+        tokio::time::pause();
+        let delay = Duration::from_secs(delay);
+        let margin = Duration::from_secs(10);
+        let err = c.unread_count().await.unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotExecuted);
+        let detailed = err.detailed();
+        assert!(
+            detailed.contains("not retrying for")
+                && detailed.contains("wrong username or password"),
+            "{detailed}"
+        );
+        let left = held_back_for(&err);
+        assert!(left <= delay && left > delay - margin, "{left:?}");
+        tokio::time::advance(delay - margin).await;
+        held_back_for(&c.inbox().await.unwrap_err());
+        held_back_for(&c.send_sms("+33612345678", "hi").await.unwrap_err());
+        assert_eq!(dev.lock().unwrap().requests, requests);
+        tokio::time::advance(margin).await;
+        tokio::time::resume();
+    }
+    let err = c.unread_count().await.unwrap_err();
+    assert!(
+        matches!(err, Error::Login(LoginError::BadCredentials)),
+        "{err:?}"
+    );
+    let d = dev.lock().unwrap();
+    assert_eq!((d.credential_checks, d.logins_ok), (5, 0));
+    assert!(d.sent.is_empty());
+}
+
+#[tokio::test]
+async fn explicit_login_success_and_logout_end_the_delay() {
+    let mut d = device(SessionMode::Gcm, 0);
+    d.login_refusal = Some(71234);
+    let (url, dev) = spawn(d).await;
+    let mut c = client(&url, PASSWORD);
+    let err = c.unread_count().await.unwrap_err();
+    assert!(
+        matches!(err, Error::Login(LoginError::Refused(71234))),
+        "{err:?}"
+    );
+    assert!(held_back_for(&c.unread_count().await.unwrap_err()) <= Duration::from_secs(60));
+    // An explicit login always reaches the device; a refusal doubles the
+    // delay.
+    let err = c.login().await.unwrap_err();
+    assert!(
+        matches!(err, Error::Login(LoginError::Refused(71234))),
+        "{err:?}"
+    );
+    assert!(held_back_for(&c.unread_count().await.unwrap_err()) > Duration::from_secs(60));
+    // A successful login resets it.
+    dev.lock().unwrap().login_refusal = None;
+    c.login().await.unwrap();
+    dev.lock().unwrap().login_refusal = Some(71234);
+    c.drop_session();
+    c.unread_count().await.unwrap_err();
+    assert!(held_back_for(&c.unread_count().await.unwrap_err()) <= Duration::from_secs(60));
+    assert_eq!(dev.lock().unwrap().credential_checks, 4);
+
+    // Logging out, which a pause of the gateway does, ends the delay even
+    // without a session: the next request logs in at once.
+    dev.lock().unwrap().login_refusal = None;
+    held_back_for(&c.unread_count().await.unwrap_err());
+    let requests = dev.lock().unwrap().requests;
+    c.logout().await.unwrap();
+    assert_eq!(dev.lock().unwrap().requests, requests);
+    assert_eq!(c.unread_count().await.unwrap(), 0);
+    let d = dev.lock().unwrap();
+    assert_eq!((d.credential_checks, d.logins_ok), (5, 2));
+}
+
+/// A URL where nothing listens: connections are refused.
+async fn unreachable_url() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    format!("http://{}", listener.local_addr().unwrap())
+}
+
+#[tokio::test]
+async fn unreachable_device_does_not_hold_back_logins() {
+    let mut c = client(&unreachable_url().await, PASSWORD);
+    // Each call tries again: only a refusal by the device holds logins back.
+    for _ in 0..2 {
+        let err = c.unread_count().await.unwrap_err();
+        assert!(matches!(err, Error::Unreachable(_)), "{err:?}");
+    }
+}
+
+/// Asserts that nothing in `err` (messages, sources, debug output) tells
+/// where the device at `url` is: neither its address nor a requested path.
+fn assert_no_device_address(err: &Error, url: &str) {
+    let (host, port) = url
+        .strip_prefix("http://")
+        .unwrap()
+        .split_once(':')
+        .unwrap();
+    let mut texts = vec![err.to_string(), err.detailed(), format!("{err:?}")];
+    let mut source = std::error::Error::source(err);
+    while let Some(s) = source {
+        texts.push(s.to_string());
+        texts.push(format!("{s:?}"));
+        source = s.source();
+    }
+    for text in texts {
+        for needle in [host, port, "http://", "/cgi", "getGDPRParm"] {
+            assert!(!text.contains(needle), "{needle:?} in {text:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn transport_errors_do_not_reveal_the_device_address() {
+    // Unreachable device. The cause is kept.
+    let url = unreachable_url().await;
+    let err = client(&url, PASSWORD).unread_count().await.unwrap_err();
+    assert!(matches!(err, Error::Unreachable(_)), "{err:?}");
+    assert!(err.detailed().starts_with("device unreachable: "), "{err}");
+    assert_no_device_address(&err, &url);
+
+    // Connection closed during the login.
+    let mut d = device(SessionMode::Gcm, 0);
+    d.key_exchange_closed = true;
+    let (url, _) = spawn(d).await;
+    let err = client(&url, PASSWORD).unread_count().await.unwrap_err();
+    assert!(
+        matches!(err, Error::Login(LoginError::Transport(_))),
+        "{err:?}"
+    );
+    assert_no_device_address(&err, &url);
+
+    // Connection closed after a send left: the error a message keeps.
+    let mut d = device(SessionMode::Gcm, 0);
+    d.fail_on = Some(("so", "DEV2_LTE_SMS_SENDNEWMSG", Failure::Replaced));
+    let (url, _) = spawn(d).await;
+    let err = client(&url, PASSWORD)
+        .send_sms("+33612345678", "hi")
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::OutcomeUnknown, "{err:?}");
+    assert_no_device_address(&err, &url);
 }
 
 #[tokio::test]

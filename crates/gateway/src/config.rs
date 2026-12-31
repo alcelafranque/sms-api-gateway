@@ -72,6 +72,9 @@ pub struct ServerConfig {
     pub listen: SocketAddr,
     /// Upper bound for the processing time of one API request.
     pub request_timeout_secs: u64,
+    /// Time a client has to send the headers of a request, also between
+    /// two requests on a kept-alive connection, before it is disconnected.
+    pub header_timeout_secs: u64,
     pub body_limit_bytes: usize,
     /// Serve Swagger UI at `/docs` (the OpenAPI document is always served at
     /// `/openapi.json`).
@@ -85,6 +88,7 @@ impl Default for ServerConfig {
         Self {
             listen: "0.0.0.0:8080".parse().unwrap(),
             request_timeout_secs: 30,
+            header_timeout_secs: 30,
             body_limit_bytes: 64 * 1024,
             swagger_ui: true,
             shutdown_timeout_secs: 30,
@@ -446,6 +450,7 @@ impl Config {
 
         // (key, value, minimum) of the durations in seconds.
         let mut durations = vec![
+            ("server.header_timeout_secs", s.header_timeout_secs, 1),
             ("database.connect_timeout_secs", d.connect_timeout_secs, 1),
             ("outbound.retry_base_secs", o.retry_base_secs, 0),
             ("outbound.retry_max_secs", o.retry_max_secs, 0),
@@ -569,6 +574,7 @@ mod tests {
                 // Would overflow the date before which rows are purged.
                 ("retention.webhook_days", "3000000"),
                 ("server.request_timeout_secs", "0"),
+                ("server.header_timeout_secs", "0"),
                 ("modem.op_timeout_secs", "0"),
                 ("outbound.idle_poll_ms", "0"),
                 ("webhooks.poll_interval_ms", "0"),

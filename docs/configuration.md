@@ -66,9 +66,22 @@ secret store rather than in the file.
 |---|---|---|
 | `listen` | `"0.0.0.0:8080"` | Address of the API listener. |
 | `request_timeout_secs` | `30` | Maximum processing time of an API request (`408` beyond). |
+| `header_timeout_secs` | `30` | Time a client has to send the headers of a request before its connection is closed, also between two requests on a kept-alive connection (see below). |
 | `body_limit_bytes` | `65536` | Maximum request body size (`413` beyond). |
 | `swagger_ui` | `true` | Serve Swagger UI at `/docs`. `/openapi.json` is always served. |
 | `shutdown_timeout_secs` | `30` | Grace period for in-flight work on `SIGTERM` / Ctrl-C. |
+
+The header timeout applies to both listeners (API and metrics), and keeps
+clients from holding connections, and file descriptors, without completing
+a request: `request_timeout_secs` only starts once the headers are read.
+The timer starts whenever the gateway waits for a request: when a
+connection opens, and after each response on a kept-alive connection. A
+kept-alive connection on which the headers of a new request do not arrive
+within `header_timeout_secs` is therefore closed. A reverse proxy that
+reuses connections to the gateway should close idle ones sooner (for
+example after 20 s with the default of 30 s): otherwise it may send a
+request on a connection that the gateway is closing at that moment, and
+the request fails (usually with a `502`).
 
 The gateway speaks plain HTTP; put it behind a TLS reverse proxy when the
 API crosses an untrusted network.
@@ -279,7 +292,7 @@ Start-up fails when:
 | `server.request_timeout_secs`, `server.body_limit_bytes`, `database.max_connections`, `outbound.max_attempts` | 1 or more |
 | `outbound.daily_quota` | 0 to 2147483647 |
 | `outbound.idle_poll_ms`, `webhooks.poll_interval_ms` | 100 or more |
-| `database.connect_timeout_secs`, `modem.op_timeout_secs`, `webhooks.timeout_secs`, `webhooks.connect_timeout_secs`, each delay of `webhooks.retry_schedule_secs` | 1 to 31536000 (one year) |
+| `server.header_timeout_secs`, `database.connect_timeout_secs`, `modem.op_timeout_secs`, `webhooks.timeout_secs`, `webhooks.connect_timeout_secs`, each delay of `webhooks.retry_schedule_secs` | 1 to 31536000 (one year) |
 | `modem.status_interval_secs`, `outbound.retry_base_secs`, `outbound.retry_max_secs`, `outbound.sending_stale_secs`, `inbound.poll_interval_secs`, `retention.interval_secs` | 0 to 31536000 (one year) |
 | `inbound.reply_window_hours` | 0 to 8760 (one year) |
 | `validation.max_segments` | 1 to 255 |

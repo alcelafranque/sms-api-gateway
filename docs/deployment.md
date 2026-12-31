@@ -136,7 +136,13 @@ The pause is stored in the database: it survives pod restarts.
 
 ### Probes
 
-- `/healthz` always answers `200` while the process runs.
+- `/healthz` always answers `200` while the process runs. The process does
+  not keep running with a dead part: if an HTTP server or a background task
+  (outbound worker, inbound poller, webhook dispatcher...) stops on its
+  own, after a panic for instance, the gateway logs it at `error` level
+  with the task's name, shuts down gracefully and exits with a non-zero
+  status, for Kubernetes (or the Compose `restart` policy) to start it
+  again.
 - `/readyz` answers `200` when the database answers **and** the device
   session is `ok` or `paused`. It answers `503` when the database is down,
   when the last device call failed (device unreachable, login refused...),
@@ -224,6 +230,10 @@ spec:
 
 Add a Service for ports `http` and `metrics`, a `PodMonitor` or
 `ServiceMonitor` on `metrics`, and an `HTTPRoute` (Envoy Gateway) to `http`.
+Envoy keeps idle upstream connections for an hour by default, while the
+gateway closes them after `server.header_timeout_secs` (30 s): set a
+shorter upstream idle timeout, with a `BackendTrafficPolicy` targeting the
+route (see [configuration](configuration.md#server)).
 The dedicated metrics listener is unauthenticated: do not route it outside
 the cluster. Without `metrics.listen`, `/metrics` is served on the main port
 to admin apps only.
