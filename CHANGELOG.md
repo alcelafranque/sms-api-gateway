@@ -7,6 +7,93 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-31
+
+This release limits what a leaked API key can send, keeps messages from
+failing during a short device outage, and makes misrouted inbound SMS
+visible. Database migration 0005 is applied automatically at startup.
+
+**Breaking:** by default, an app can now send 1000 messages per 24 hours,
+only to the country of `validation.default_region`, and not to premium-rate
+numbers. Check the configuration before upgrading;
+[docs/configuration.md](docs/configuration.md) gives the settings that
+restore the behaviour of 0.2. A reverse proxy in front of the gateway also
+needs an upstream idle timeout below `server.header_timeout_secs`.
+
+### Added
+
+- `outbound.daily_quota` (default 1000, `0` = unlimited): messages an app
+  can have accepted over the last 24 hours, whatever became of them.
+  `app create` and `app update` take `--daily-quota N` to override it for
+  one app, and `app update --default-daily-quota` removes the override.
+  Beyond the quota, `POST /v1/messages` answers `429 quota_exceeded` with a
+  `Retry-After` header. Replays of an `Idempotency-Key` do not count.
+- `validation.allow_premium_rate` (default `false`).
+- `GET /v1/messages/unrouted`, for admin apps: lists the inbound messages
+  stored without an app, with the pagination of `GET /v1/messages`. Admin
+  keys can thereby read the sender and text of these messages.
+- `server.header_timeout_secs` (default 30), see Security.
+- Warnings when `inbound.default_app` names no app or a disabled one: at
+  startup (the gateway still starts), and at each scan that stores messages
+  without an app because of it.
+- `serve` logs the outbound destination policy at startup.
+- `tplink-ex`: `LoginError::Backoff`, `ClientConfig::login_backoff` and
+  `ClientConfig::login_backoff_max`.
+
+### Changed
+
+- **Breaking:** an empty `validation.allowed_prefixes` (the default) only
+  accepts the country calling code of `validation.default_region` (`+33` for
+  `FR`, which does not include the French overseas departments), instead of
+  every country. `["+"]` accepts every country.
+- **Breaking:** premium-rate and shared-cost numbers are refused unless
+  `validation.allow_premium_rate` is `true`, even when `allowed_prefixes`
+  matches them.
+- `outbound.max_attempts` defaults to 12 instead of 5, and
+  `outbound.retry_max_secs` to 120 instead of 600: retries span about 16
+  minutes instead of 150 seconds. Configurations setting these keys keep
+  their values.
+- `app create` and `app update` refuse a keyword containing whitespace,
+  which could never match, and a keyword already used by another app,
+  enabled or not. `app update` only checks the keywords the app does not
+  have yet.
+- When several apps own a keyword, which earlier versions accepted, the
+  oldest enabled one gets the messages. `serve` logs a warning at startup
+  naming such keywords, and those that cannot match, with their apps.
+- `app disable` cancels the queued messages of the app and prints how many.
+  They are not restored by `app enable`.
+- `tplink-ex`: `Error` variants hold an `HttpError` instead of a
+  `reqwest::Error`.
+
+### Fixed
+
+- The queued SMS of a disabled app were still sent. They now end as
+  `failed`, with the error `app disabled before the send` and no webhook. A
+  request authenticated just before the disable gets `403` instead of
+  queuing a message.
+- A device unreachable for about 3 minutes, during a reboot for instance,
+  made the messages queued at that moment fail.
+- With a wrong device password, the gateway logged in about five times a
+  minute, indefinitely, which can lock the device account. After a refused
+  login, it now waits 60 seconds before the next one, doubled at each
+  refusal up to 30 minutes. Pausing then resuming the modem ends the delay.
+- When a background task or an HTTP server died, the process kept running
+  and answering `/healthz` with `200`. The gateway now logs its name, shuts
+  down gracefully and exits with a non-zero status, for the container
+  runtime to restart it.
+- When the device clock ran ahead of the gateway's by more than the polling
+  delay, replies to a recent SMS went to the default app or to no app.
+
+### Security
+
+- Connections that never complete the headers of a request, or stay idle,
+  are closed after `server.header_timeout_secs`. They used to stay open
+  indefinitely, so any client reaching the port could exhaust the file
+  descriptors of the process.
+- Device errors no longer contain the device URL. It was visible to every
+  app in `GET /v1/modem`, in the `error` of messages and in webhooks.
+- Updated serde_json (RUSTSEC-2026-0650) and cookie (GHSA-8wcq-xq25-7fhm).
+
 ## [0.2.0] - 2026-12-13
 
 This release fixes several ways the gateway could lose, duplicate or block
@@ -169,7 +256,8 @@ Initial release.
   in-memory mock.
 - Container image and Compose file.
 
-[Unreleased]: https://github.com/alcelafranque/sms-api-gateway/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/alcelafranque/sms-api-gateway/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/alcelafranque/sms-api-gateway/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/alcelafranque/sms-api-gateway/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/alcelafranque/sms-api-gateway/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/alcelafranque/sms-api-gateway/releases/tag/v0.1.0
