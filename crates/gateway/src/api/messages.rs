@@ -36,7 +36,8 @@ pub struct SendRequest {
 /// The message is stored as `queued` and sent asynchronously; follow its
 /// status with `GET /v1/messages/{id}` or the `message.*` webhooks. With an
 /// `Idempotency-Key` header, repeating the same request returns the message
-/// created by the first one (header `Idempotent-Replayed: true`).
+/// created by the first one (header `Idempotent-Replayed: true`), even when
+/// the app has reached its daily quota.
 #[utoipa::path(
     post,
     path = "/v1/messages",
@@ -49,8 +50,11 @@ pub struct SendRequest {
     responses(
         (status = 202, description = "Queued", body = MessageView),
         (status = 401, body = ErrorBody),
+        (status = 403, description = "App disabled", body = ErrorBody),
         (status = 409, description = "Idempotency key reused with another payload", body = ErrorBody),
-        (status = 422, description = "Invalid recipient, or text empty or longer than `validation.max_segments` SMS segments", body = ErrorBody),
+        (status = 422, description = "Invalid recipient, destination not allowed, or text empty or longer than `validation.max_segments` SMS segments", body = ErrorBody),
+        (status = 429, description = "Daily quota of the app reached (`quota_exceeded`)", body = ErrorBody,
+         headers(("Retry-After" = u64, description = "Seconds until the app can send one more message"))),
     ),
     security(("api_key" = [])),
 )]
@@ -79,10 +83,10 @@ pub async fn send(
 
     let to = state.policy.destination(&req.to).map_err(|e| match e {
         NumberError::Invalid => ApiError::validation("to: not a valid phone number"),
-        NumberError::NotAllowed => ApiError::new(
+        NumberError::NotAllowed | NumberError::PremiumRate => ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "destination_not_allowed",
-            "to: destination not allowed by the gateway policy",
+            format!("to: {e}"),
         ),
     })?;
     if req.text.trim().is_empty() {
@@ -124,6 +128,7 @@ pub async fn send(
             client_ref: req.client_ref.as_deref(),
             idempotency_key: idempotency_key.as_deref(),
         },
+        state.config.outbound.daily_quota,
     )
     .await?;
 
@@ -150,6 +155,19 @@ pub async fn send(
                 "idempotency_conflict",
                 "Idempotency-Key already used with a different request",
             ));
+        }
+        InsertOutcome::AppDisabled => return Err(ApiError::forbidden("app disabled")),
+        InsertOutcome::QuotaExceeded {
+            quota,
+            retry_after_secs,
+        } => {
+            tracing::warn!(app = %app.name, quota, retry_after_secs, "daily quota reached");
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "quota_exceeded",
+                format!("daily quota reached: {quota} messages per 24 hours"),
+            )
+            .with_retry_after(retry_after_secs));
         }
     };
 

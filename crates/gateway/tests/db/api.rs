@@ -7,6 +7,7 @@ use axum::http::{Method, Request, StatusCode};
 use gateway::api::{self, AppState};
 use gateway::apps;
 use gateway::config::ModemKind;
+use gateway::messages::{self, InsertOutcome, NewOutbound};
 use gateway::modem_ctl::PauseState;
 use gateway::phone::NumberPolicy;
 use metrics_exporter_prometheus::PrometheusBuilder;
@@ -216,6 +217,132 @@ async fn idempotency_key_replays_or_conflicts(pool: PgPool) {
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(err["error"]["code"], "idempotency_conflict");
+}
+
+async fn send_with_key(
+    router: &Router,
+    key: &str,
+    idempotency_key: &str,
+) -> (StatusCode, axum::http::HeaderMap, Value) {
+    let body = json!({"to": "+33612345678", "text": "hello"});
+    let idem = [("idempotency-key", idempotency_key)];
+    call(
+        router,
+        Method::POST,
+        "/v1/messages",
+        Some(key),
+        &idem,
+        Some(body),
+    )
+    .await
+}
+
+fn retry_after(headers: &axum::http::HeaderMap) -> u64 {
+    headers["retry-after"].to_str().unwrap().parse().unwrap()
+}
+
+#[sqlx::test(migrator = "gateway::db::MIGRATOR")]
+async fn daily_quota_refuses_new_messages_but_not_replays(pool: PgPool) {
+    let mut state = app_state(&pool);
+    Arc::make_mut(&mut state.config).outbound.daily_quota = 2;
+    let router = api::router(state, true);
+    let (_, key) = create_app(&pool, "a", None, &[], false).await;
+    let (_, unlimited) = create_app(&pool, "b", None, &[], false).await;
+    let req = apps::UpdateApp {
+        daily_quota: Some(Some(0)),
+        ..Default::default()
+    };
+    apps::update(&pool, "b", req).await.unwrap();
+
+    let (status, _, first) = send_with_key(&router, &key, "k1").await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let (status, _, _) = send_with_key(&router, &key, "k2").await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    // Every accepted message counts, whatever became of it.
+    sqlx::query("UPDATE messages SET status = 'failed' WHERE id = $1::uuid")
+        .bind(first["id"].as_str())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (status, headers, err) = send_with_key(&router, &key, "k3").await;
+    assert_eq!(
+        (status, err["error"]["code"].as_str()),
+        (StatusCode::TOO_MANY_REQUESTS, Some("quota_exceeded"))
+    );
+    assert!((86_000..=86_400).contains(&retry_after(&headers)));
+
+    // A replay still answers with the original message.
+    let (status, headers, replay) = send_with_key(&router, &key, "k1").await;
+    assert_eq!(
+        (status, &replay["id"]),
+        (StatusCode::ACCEPTED, &first["id"])
+    );
+    assert_eq!(headers["idempotent-replayed"], "true");
+
+    // An app's own quota replaces the configured one (0 = unlimited).
+    for i in 0..3 {
+        let (status, _, _) = send_with_key(&router, &unlimited, &format!("u{i}")).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+
+    // Retry-After is the time until the oldest message leaves the window.
+    let age = |hours: i32| {
+        sqlx::query("UPDATE messages SET created_at = now() - make_interval(hours => $2) WHERE id = $1::uuid")
+            .bind(first["id"].as_str())
+            .bind(hours)
+            .execute(&pool)
+    };
+    age(23).await.unwrap();
+    let (status, headers, _) = send_with_key(&router, &key, "k3").await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!((3_500..=3_600).contains(&retry_after(&headers)));
+    // Once it has left, the refused key is still free.
+    age(25).await.unwrap();
+    let (status, headers, _) = send_with_key(&router, &key, "k3").await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert!(headers.get("idempotent-replayed").is_none());
+}
+
+#[sqlx::test(migrator = "gateway::db::MIGRATOR")]
+async fn concurrent_inserts_cannot_exceed_the_quota(pool: PgPool) {
+    let (app, _) = create_app(&pool, "a", None, &[], false).await;
+    let insert = |text: String| {
+        let pool = pool.clone();
+        async move {
+            let new = NewOutbound {
+                app_id: app.id,
+                to: "+33612345678",
+                text: &text,
+                client_ref: None,
+                idempotency_key: None,
+            };
+            messages::insert_outbound(&pool, new, 5).await.unwrap()
+        }
+    };
+    let mut tasks = tokio::task::JoinSet::new();
+    for i in 0..20 {
+        tasks.spawn(insert(format!("hello {i}")));
+    }
+    let mut created = 0;
+    while let Some(outcome) = tasks.join_next().await {
+        match outcome.unwrap() {
+            InsertOutcome::Created(_) => created += 1,
+            InsertOutcome::QuotaExceeded { quota: 5, .. } => {}
+            _ => panic!("unexpected outcome"),
+        }
+    }
+    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM messages")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!((created, stored), (5, 5));
+
+    // A request authenticated before the app was disabled stores nothing.
+    apps::set_enabled(&pool, "a", false).await.unwrap();
+    assert!(matches!(
+        insert("late".into()).await,
+        InsertOutcome::AppDisabled
+    ));
 }
 
 #[sqlx::test(migrator = "gateway::db::MIGRATOR")]

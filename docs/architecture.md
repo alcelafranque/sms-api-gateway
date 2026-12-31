@@ -145,10 +145,38 @@ outcome to `Unavailable`: repeating a read is always safe.
 
 ## Outbound messages
 
-`POST /v1/messages` validates the request (E.164 normalization, prefix
-policy, text length in SMS segments, idempotency key), stores the message
-as `queued` and wakes the outbound worker. It returns `202 Accepted`
+`POST /v1/messages` validates the request (E.164 normalization,
+destination policy, text length in SMS segments, idempotency key), checks
+the app's daily quota, stores the message as `queued` and wakes the
+outbound worker. It returns `202 Accepted`
 immediately; the send itself is asynchronous.
+
+### Daily quota
+
+The quota (`outbound.daily_quota`, or `apps.daily_quota`) is checked when a
+message is stored, in one transaction:
+
+1. Lock the app row with `SELECT ... FOR NO KEY UPDATE` and check that the
+   app is still enabled. The stores of one app thus run one after the
+   other, and wait for `app disable`, which takes the same lock: a request
+   authenticated just before the disable gets the same `403` as the
+   authentication. `FOR UPDATE` would also block the foreign key checks of
+   the other rows referencing the app (inbound messages, webhook
+   deliveries).
+2. Insert the message, `ON CONFLICT DO NOTHING` on the idempotency key. A
+   replay creates no row: the existing message is returned without
+   counting.
+3. If a row was created, count the app's outbound messages created over
+   the last 24 hours, this one included, newest first through the
+   `(app_id, created_at, id)` index, stopping at quota + 1. Over the
+   quota, roll back, which also frees the idempotency key, and answer
+   `429` with the time until the message whose departure makes room
+   leaves the window.
+
+Concurrent requests of one app cannot exceed the quota, since each one
+counts after the previous one committed. Every outbound message counts,
+whatever its status, so that failing sends cannot be used to get around
+the quota.
 
 ### State machine
 
@@ -160,6 +188,7 @@ stateDiagram-v2
     sending --> submitted: device accepted, no confirmation
     sending --> queued: Unavailable and attempts < max_attempts
     sending --> failed: Rejected / Protocol, or Unavailable on the last attempt
+    queued --> failed: app disabled
     sending --> unknown: Unknown, or stuck in sending (gateway crash)
     sent --> [*]
     submitted --> [*]
@@ -173,7 +202,7 @@ stateDiagram-v2
 | `sending` | Claimed by the worker; the device call is in progress. | none |
 | `sent` | The device reported the message as sent (`sendResult` 1). | `message.sent` |
 | `submitted` | The device accepted the message but gave no usable result within the polling window (about 20 s): none at all, or only one that cannot be told apart from the result of a previous send. | `message.sent` |
-| `failed` | The device refused it, or every attempt found the device unavailable. | `message.failed` |
+| `failed` | The device refused it, every attempt found the device unavailable, or its app was disabled before the send. | `message.failed`, none when the app was disabled |
 | `unknown` | The outcome cannot be known. Never re-sent automatically. | `message.unknown` |
 
 Neither `sent` nor `submitted` is a delivery report: they only describe what
@@ -183,8 +212,9 @@ implemented.
 ### Claiming and pacing
 
 The worker claims the oldest due message (`status = 'queued' AND
-next_attempt_at <= now()`, ordered by `next_attempt_at, created_at`) and
-moves it to `sending` with `attempts + 1` in a single statement. It waits at
+next_attempt_at <= now()`, ordered by `next_attempt_at, created_at`) whose
+app is not disabled, and moves it to `sending` with `attempts + 1` in a
+single statement. It waits at
 least `outbound.min_interval_ms` between two attempts, because operators
 dislike bursts. When idle it sleeps until woken by a new message or for
 `outbound.idle_poll_ms`. While the modem is paused it claims nothing.
@@ -195,15 +225,34 @@ Retries happen in exactly one case: the send failed with `Unavailable`
 (nothing reached the device) and the message has made fewer than
 `outbound.max_attempts` attempts. The message goes back to `queued` with
 `next_attempt_at = now + min(retry_base_secs * 2^(attempts - 1),
-retry_max_secs)`. With the defaults (10 s base, 600 s cap, 5 attempts) the
-delays are 10, 20, 40 and 80 s, and the fifth failure ends in `failed`.
+retry_max_secs)`. With the defaults (10 s base, 120 s cap, 12 attempts) the
+delays are 10, 20, 40 and 80 s, then 120 s seven times: the twelfth attempt
+comes at least 990 s (16.5 minutes) after the first, and its failure ends
+in `failed`. A device that reboots or updates its firmware is unreachable
+for a few minutes, an `Unavailable` error that is always safe to retry:
+the messages are sent once it is back instead of failing.
 
 On top of the per-message backoff, consecutive `Unavailable` errors slow
 the worker itself down with the same formula, so that a device outage does
-not burn the attempts of every queued message in a few seconds.
+not burn the attempts of every queued message in a few seconds. With the
+120 s cap, the worker resumes sending at most 2 minutes after the device is
+back.
 
 `Rejected` and `Protocol` end in `failed` at once. `Unknown` ends in
 `unknown` at once.
+
+### Disabled apps
+
+Disabling an app (`sms-gateway app disable`) stops its messages, not only
+its API key: in the same transaction, its `queued` messages move to
+`failed` with the error `app disabled before the send`, and the worker
+never claims a message of a disabled app. A message already in `sending`
+is not interrupted. If that attempt ends in a retry, the message is back in
+`queued`; the worker cancels such messages every minute, together with the
+check for stale sends. Enabling the app again first cancels whatever is
+still queued, so nothing queued while the app was disabled is sent
+afterwards; cancelled messages are not restored. These messages get no
+webhook, since a disabled app receives none.
 
 ### Why `unknown` is never re-sent
 
@@ -463,9 +512,10 @@ Client applications.
 | `key_prefix` | Public lookup part of the API key (12 hex characters), unique. |
 | `key_hash` | SHA-256 of the full API key. The key itself is never stored. |
 | `admin` | May pause/resume the modem, read `/metrics` on the main listener, and use the dev routes. |
-| `enabled` | A disabled app's key is refused (`403`) and it receives no webhooks or inbound routing. |
+| `enabled` | A disabled app's key is refused (`403`), its queued messages are cancelled, and it receives no webhooks or inbound routing. |
 | `webhook_url`, `webhook_secret` | Webhook target and HMAC secret (stored in clear: it is needed to sign). |
 | `inbound_keywords` | Upper-case keywords for inbound routing. |
+| `daily_quota` | Messages the app may have accepted over the last 24 hours. `NULL` follows `outbound.daily_quota`, `0` is unlimited. |
 
 ### `messages`
 

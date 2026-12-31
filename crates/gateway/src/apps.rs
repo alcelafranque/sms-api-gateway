@@ -9,6 +9,8 @@ use sqlx::PgPool;
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
+use crate::messages;
+
 const KEY_TAG: &str = "sgw_";
 const PREFIX_LEN: usize = 12;
 
@@ -23,6 +25,9 @@ pub struct App {
     pub webhook_url: Option<String>,
     pub webhook_secret: Option<String>,
     pub inbound_keywords: Vec<String>,
+    /// Messages accepted per 24 hours; `None` follows
+    /// `outbound.daily_quota`, `0` is unlimited.
+    pub daily_quota: Option<i32>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -77,7 +82,7 @@ pub fn normalize_keywords(keywords: &[String]) -> Vec<String> {
 }
 
 const APP_COLUMNS: &str = "id, name, key_prefix, key_hash, admin, enabled, webhook_url, \
-                           webhook_secret, inbound_keywords, created_at";
+                           webhook_secret, inbound_keywords, daily_quota, created_at";
 
 pub async fn find_by_prefix(pool: &PgPool, prefix: &str) -> sqlx::Result<Option<App>> {
     sqlx::query_as(&format!(
@@ -115,6 +120,8 @@ pub struct CreateApp {
     pub admin: bool,
     pub webhook_url: Option<String>,
     pub keywords: Vec<String>,
+    /// `None` follows `outbound.daily_quota`.
+    pub daily_quota: Option<i32>,
 }
 
 /// Creates an app; returns it with its API key and webhook secret in clear.
@@ -123,8 +130,8 @@ pub async fn create(pool: &PgPool, req: CreateApp) -> anyhow::Result<(App, Strin
     let secret = req.webhook_url.as_ref().map(|_| generate_webhook_secret());
     let app = sqlx::query_as(&format!(
         "INSERT INTO apps (id, name, key_prefix, key_hash, admin, webhook_url, webhook_secret,
-                           inbound_keywords)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                           inbound_keywords, daily_quota)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
          RETURNING {APP_COLUMNS}"
     ))
     .bind(Uuid::now_v7())
@@ -135,6 +142,7 @@ pub async fn create(pool: &PgPool, req: CreateApp) -> anyhow::Result<(App, Strin
     .bind(&req.webhook_url)
     .bind(&secret)
     .bind(normalize_keywords(&req.keywords))
+    .bind(req.daily_quota)
     .fetch_one(pool)
     .await
     .map_err(|e| match &e {
@@ -146,13 +154,39 @@ pub async fn create(pool: &PgPool, req: CreateApp) -> anyhow::Result<(App, Strin
     Ok((app, key.key))
 }
 
-pub async fn set_enabled(pool: &PgPool, name: &str, enabled: bool) -> sqlx::Result<bool> {
-    let res = sqlx::query("UPDATE apps SET enabled = $2, updated_at = now() WHERE name = $1")
-        .bind(name)
+/// Enables or disables an app and cancels the queued messages of a disabled
+/// app (see [`messages::cancel_queued_of_disabled_apps`]): when disabling,
+/// in the same transaction; when enabling a disabled app, before it is
+/// enabled again, so that a message re-queued in the meantime is not sent.
+/// Enabling an enabled app leaves its queue alone. Returns `None` when no
+/// app has this name, else the number of messages cancelled.
+pub async fn set_enabled(pool: &PgPool, name: &str, enabled: bool) -> sqlx::Result<Option<u64>> {
+    let mut tx = pool.begin().await?;
+    // Waits for the message inserts in progress, which hold the same lock
+    // (see `messages::insert_outbound`): none can queue a message once the
+    // app is disabled.
+    let Some((id, was_enabled)): Option<(Uuid, bool)> =
+        sqlx::query_as("SELECT id, enabled FROM apps WHERE name = $1 FOR NO KEY UPDATE")
+            .bind(name)
+            .fetch_optional(&mut *tx)
+            .await?
+    else {
+        return Ok(None);
+    };
+    let mut cancelled = 0;
+    if enabled && !was_enabled {
+        cancelled = messages::cancel_queued_of_disabled_apps(&mut tx, Some(id)).await?;
+    }
+    sqlx::query("UPDATE apps SET enabled = $2, updated_at = now() WHERE id = $1")
+        .bind(id)
         .bind(enabled)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
-    Ok(res.rows_affected() == 1)
+    if !enabled {
+        cancelled = messages::cancel_queued_of_disabled_apps(&mut tx, Some(id)).await?;
+    }
+    tx.commit().await?;
+    Ok(Some(cancelled))
 }
 
 pub async fn rotate_key(pool: &PgPool, name: &str) -> sqlx::Result<Option<String>> {
@@ -175,6 +209,8 @@ pub struct UpdateApp {
     pub webhook_url: Option<Option<String>>,
     pub rotate_webhook_secret: bool,
     pub keywords: Option<Vec<String>>,
+    /// `Some(None)` goes back to `outbound.daily_quota`.
+    pub daily_quota: Option<Option<i32>>,
 }
 
 /// Applies `req`; returns the updated app and the new webhook secret when
@@ -210,7 +246,7 @@ pub async fn update(
         .unwrap_or(app.inbound_keywords.clone());
     let app = sqlx::query_as(&format!(
         "UPDATE apps SET admin = $2, webhook_url = $3, webhook_secret = $4,
-                         inbound_keywords = $5, updated_at = now()
+                         inbound_keywords = $5, daily_quota = $6, updated_at = now()
          WHERE id = $1 RETURNING {APP_COLUMNS}"
     ))
     .bind(app.id)
@@ -218,6 +254,7 @@ pub async fn update(
     .bind(&webhook_url)
     .bind(&webhook_secret)
     .bind(&keywords)
+    .bind(req.daily_quota.unwrap_or(app.daily_quota))
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -239,6 +276,7 @@ mod tests {
             webhook_url: None,
             webhook_secret: None,
             inbound_keywords: Vec::new(),
+            daily_quota: None,
             created_at: Utc::now(),
         }
     }
