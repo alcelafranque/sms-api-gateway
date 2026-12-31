@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use gateway::api::dev::DevModem;
+use gateway::apps::{self, UpdateApp};
 use gateway::config::InboundConfig;
 use gateway::modem_ctl::ModemHandle;
 use gateway::phone::NumberPolicy;
@@ -140,6 +141,98 @@ async fn routes_by_keyword_then_reply_then_default(pool: PgPool) {
     let last = inbound(&pool).await.pop().unwrap();
     assert_eq!((last.2, last.3.as_str()), (None, "none"));
     assert_eq!(deliveries(&pool).await.len(), 4);
+}
+
+#[sqlx::test(migrator = "gateway::db::MIGRATOR")]
+async fn replies_are_routed_when_the_device_clock_is_ahead(pool: PgPool) {
+    let (otp, _) = create_app(&pool, "otp", None, &[], false).await;
+    let (device, handle) = mock_modem();
+    queue(&pool, otp.id, "+33612345678", "your code").await;
+    OutboundWorker {
+        pool: pool.clone(),
+        modem: handle.clone(),
+        config: config().outbound,
+        wake: wake(),
+        webhook_wake: wake(),
+    }
+    .step()
+    .await
+    .unwrap();
+
+    let poller = poller(&pool, &handle, InboundConfig::default());
+    // A reply received right after the send, by a device whose clock runs
+    // ten minutes ahead of the gateway's.
+    let ahead = chrono::Utc::now() + chrono::Duration::minutes(10);
+    let device_time = ahead.with_timezone(&poller.timezone).naive_local();
+    device.inject_inbound_at("+33612345678", "thanks", Some(device_time));
+    // Without a device time, the reply rule is still skipped.
+    device.inject_inbound_at("+33612345678", "no time", None);
+    poller.poll_once(&mut PollState::default()).await.unwrap();
+
+    let s = |v: &str| v.to_string();
+    assert_eq!(
+        inbound(&pool).await,
+        [
+            (s("+33612345678"), s("thanks"), Some(otp.id), s("reply")),
+            (s("+33612345678"), s("no time"), None, s("none")),
+        ]
+    );
+    // The reception time stays the one the device reported.
+    let received_at: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT received_at FROM messages WHERE body = 'thanks'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(received_at > chrono::Utc::now() + chrono::Duration::minutes(9));
+}
+
+#[sqlx::test(migrator = "gateway::db::MIGRATOR")]
+async fn legacy_duplicate_keywords_go_to_the_oldest_app(pool: PgPool) {
+    create_app(&pool, "newer", None, &[], false).await;
+    let (older, _) = create_app(&pool, "older", None, &[], false).await;
+    // Keywords accepted by earlier versions. Each update moves the row, so
+    // that the table order is not the creation order.
+    sqlx::query(
+        "UPDATE apps SET inbound_keywords = CASE name
+             WHEN 'older' THEN ARRAY['PAY', 'PAY NOW'] ELSE ARRAY['PAY'] END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE apps SET created_at = created_at - interval '1 day' WHERE name = 'older'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let (dev, handle) = modem();
+    let poller = poller(&pool, &handle, InboundConfig::default());
+    dev.inject_inbound("+33700000000", "pay 42");
+    poller.poll_once(&mut PollState::default()).await.unwrap();
+    let stored = inbound(&pool).await.pop().unwrap();
+    assert_eq!((stored.2, stored.3.as_str()), (Some(older.id), "keyword"));
+
+    let issues = apps::keyword_issues(&pool).await.unwrap();
+    let s = |v: &str| v.to_string();
+    assert_eq!(
+        issues.duplicated,
+        [(s("PAY"), vec![s("older"), s("newer")])]
+    );
+    assert_eq!(issues.unusable, [(s("PAY NOW"), s("older"))]);
+    // Updates that add no keyword still work on these apps.
+    let keep = UpdateApp {
+        keywords: Some(vec![s("pay")]),
+        admin: Some(true),
+        ..UpdateApp::default()
+    };
+    apps::update(&pool, "newer", keep).await.unwrap().unwrap();
+    let webhook = UpdateApp {
+        webhook_url: Some(Some(s("http://127.0.0.1:9/hook"))),
+        ..UpdateApp::default()
+    };
+    apps::update(&pool, "older", webhook)
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[sqlx::test(migrator = "gateway::db::MIGRATOR")]

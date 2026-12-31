@@ -14,8 +14,9 @@ use metrics_exporter_prometheus::PrometheusBuilder;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tower::ServiceExt;
+use uuid::Uuid;
 
-use crate::{config, create_app, modem, wake};
+use crate::{config, create_app, modem, queue, wake};
 
 fn app_state(pool: &PgPool) -> AppState {
     let config = config();
@@ -118,6 +119,84 @@ async fn apps_only_see_their_own_messages(pool: PgPool) {
     apps::set_enabled(&pool, "a", false).await.unwrap();
     let (status, _, _) = call(&router, Method::GET, &uri, Some(&key_a), &[], None).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[sqlx::test(migrator = "gateway::db::MIGRATOR")]
+async fn admins_list_unrouted_inbound_messages(pool: PgPool) {
+    let router = router(&pool);
+    let (app, key) = create_app(&pool, "a", None, &[], false).await;
+    let (_, admin) = create_app(&pool, "ops", None, &[], true).await;
+    // The outbound messages of a deleted app have no app either.
+    let (gone, _) = create_app(&pool, "gone", None, &[], false).await;
+    queue(&pool, gone.id, "+33612345678", "outbound").await;
+    sqlx::query("DELETE FROM apps WHERE id = $1")
+        .bind(gone.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Oldest first.
+    for (age, app_id, text) in [
+        (4, None, "one"),
+        (3, Some(app.id), "routed"),
+        (2, None, "two"),
+        (1, None, "three"),
+    ] {
+        sqlx::query(
+            "INSERT INTO messages (id, app_id, direction, status, peer, body, body_sha256,
+                                   routed_by, received_at, created_at)
+             VALUES ($1, $2, 'inbound', 'received', '+33700000000', $3,
+                     sha256(convert_to($3, 'UTF8')),
+                     CASE WHEN $2 IS NULL THEN 'none' ELSE 'default' END,
+                     now(), now() - make_interval(secs => $4::int))",
+        )
+        .bind(Uuid::now_v7())
+        .bind(app_id)
+        .bind(text)
+        .bind(age)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let list = |key: String, query: &str| {
+        let router = router.clone();
+        let uri = format!("/v1/messages/unrouted{query}");
+        async move {
+            let (status, _, body) = call(&router, Method::GET, &uri, Some(&key), &[], None).await;
+            let texts: Vec<String> = body["items"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .map(|m| m["text"].as_str().unwrap().into())
+                        .collect()
+                })
+                .unwrap_or_default();
+            (
+                status,
+                texts,
+                body["next_cursor"].as_str().map(String::from),
+            )
+        }
+    };
+
+    let (status, _, _) = list(key.clone(), "").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, texts, cursor) = list(admin.clone(), "?limit=2").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(texts, ["three", "two"]);
+    let (_, texts, cursor) = list(
+        admin.clone(),
+        &format!("?limit=2&cursor={}", cursor.unwrap()),
+    )
+    .await;
+    assert_eq!(texts, ["one"]);
+    assert_eq!(cursor, None);
+    let (_, texts, _) = list(admin.clone(), "?order=asc").await;
+    assert_eq!(texts, ["one", "two", "three"]);
+    // Only the parameters that apply to these messages are accepted.
+    let (status, _, _) = list(admin.clone(), "?direction=inbound").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
 #[sqlx::test(migrator = "gateway::db::MIGRATOR")]

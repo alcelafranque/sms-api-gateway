@@ -7,10 +7,11 @@ use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
 use super::AppState;
-use super::auth::AuthApp;
+use super::auth::{AdminApp, AuthApp};
 use super::error::{ApiError, ErrorBody, Json, Path, Query};
 use crate::messages::{
-    self, Cursor, Direction, InsertOutcome, ListFilter, MessageView, NewOutbound, Order, Status,
+    self, Cursor, Direction, InsertOutcome, ListFilter, MessageView, NewOutbound, Order, Owner,
+    Status,
 };
 use crate::phone::{Masked, NumberError};
 use crate::sms_text::{Encoding, SmsSize};
@@ -249,6 +250,66 @@ pub async fn list(
     AuthApp(app): AuthApp,
     Query(params): Query<ListParams>,
 ) -> Result<Json<MessagePage>, ApiError> {
+    list_page(&state, Owner::App(app.id), params).await
+}
+
+#[derive(Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub struct UnroutedParams {
+    /// Only messages created at or after this time (RFC 3339).
+    pub since: Option<DateTime<Utc>>,
+    /// Only messages created before this time (RFC 3339).
+    pub until: Option<DateTime<Utc>>,
+    /// Sort by creation time; default `desc` (newest first).
+    pub order: Option<Order>,
+    /// Page size, 1 to 500 (default 50).
+    pub limit: Option<i64>,
+    /// `next_cursor` of the previous page (same filters and order).
+    pub cursor: Option<String>,
+}
+
+/// List the inbound messages routed to no app (admin apps only).
+///
+/// Inbound SMS matching no keyword nor reply correlation, when no default
+/// app receives them, are stored without an app. This lists every inbound
+/// message without an app, texts included; never an outbound message.
+#[utoipa::path(
+    get,
+    path = "/v1/messages/unrouted",
+    tag = "messages",
+    params(UnroutedParams),
+    responses(
+        (status = 200, body = MessagePage),
+        (status = 400, body = ErrorBody),
+        (status = 401, body = ErrorBody),
+        (status = 403, description = "Not an admin app", body = ErrorBody),
+    ),
+    security(("api_key" = [])),
+)]
+pub async fn list_unrouted(
+    State(state): State<AppState>,
+    _admin: AdminApp,
+    Query(params): Query<UnroutedParams>,
+) -> Result<Json<MessagePage>, ApiError> {
+    let params = ListParams {
+        direction: None,
+        status: None,
+        since: params.since,
+        until: params.until,
+        order: params.order,
+        limit: params.limit,
+        cursor: params.cursor,
+    };
+    list_page(&state, Owner::Unrouted, params).await
+}
+
+/// One page of `owner`'s messages.
+async fn list_page(
+    state: &AppState,
+    owner: Owner,
+    params: ListParams,
+) -> Result<Json<MessagePage>, ApiError> {
     let limit = params.limit.unwrap_or(50);
     if !(1..=500).contains(&limit) {
         return Err(ApiError::bad_request("limit must be between 1 and 500"));
@@ -259,6 +320,7 @@ pub async fn list(
         .map(|c| Cursor::decode(c).ok_or_else(|| ApiError::bad_request("invalid cursor")))
         .transpose()?;
     let filter = ListFilter {
+        owner,
         direction: params.direction,
         status: params.status,
         since: params.since,
@@ -267,7 +329,7 @@ pub async fn list(
         cursor,
         limit,
     };
-    let (rows, next_cursor) = messages::list_for_app(&state.pool, app.id, &filter).await?;
+    let (rows, next_cursor) = messages::list(&state.pool, &filter).await?;
     Ok(Json(MessagePage {
         items: rows.iter().map(MessageView::from).collect(),
         next_cursor,

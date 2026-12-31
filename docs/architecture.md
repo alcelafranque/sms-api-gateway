@@ -438,8 +438,14 @@ most one app, by the first rule that matches:
 1. **Keyword.** The first word of the text, upper-cased, equals one of an
    enabled app's keywords (`RDV tomorrow 10am` goes to the app owning
    `RDV`). Keywords are exact words, not prefixes, and are stored
-   upper-case. Keep them unique across apps: if two apps share a keyword,
-   which one wins is unspecified.
+   upper-case. The CLI refuses a keyword containing whitespace or used by
+   another app, enabled or not; it locks the `apps` table against
+   concurrent writes while it checks, so that two commands cannot give
+   the same keyword to two apps. Earlier versions accepted both: when
+   several apps own a keyword, the oldest enabled one (by creation time,
+   then id) gets the messages, and `serve` logs a warning at start-up
+   naming the keywords owned by several apps or impossible to match,
+   with their apps.
 2. **Reply correlation.** Find the most recent attempt to send to this
    number from an enabled app, within `inbound.reply_window_hours` before
    the inbound SMS arrived (outbound status `sending`, `sent`,
@@ -448,14 +454,26 @@ most one app, by the first rule that matches:
    claims it, before the modem call. This is a timing heuristic for
    routing. An attempt later than the device timestamp
    is ineligible, including one in the same second when the device reports
-   whole seconds. A missing, ambiguous or future reception time skips this
-   rule.
-3. **Default.** `inbound.default_app`, if set and enabled.
+   whole seconds. A device timestamp later than the scan that lists the
+   message means that the device clock runs ahead of the gateway's: the
+   scan time is used instead, since the message was received before it.
+   An attempt made between the real reception and the scan can then be
+   taken for the one the message answers. A device clock running behind
+   the gateway's is not compensated: the attempts made within that lag
+   before the reception look later than the message and are ineligible.
+   A missing or ambiguous reception time skips this rule. The stored
+   `received_at` is not clamped: it is the device time, as reported.
+3. **Default.** `inbound.default_app`, if set and enabled. A name that
+   matches no app, or a disabled app, is reported by a warning at
+   start-up (the gateway still starts: the app may be created later)
+   and by a warning at each scan that stores a message without an app
+   because of it.
 
 The rule that matched is stored in `routed_by` (`keyword`, `reply`,
-`default`, or `none`). A message routed to no app is only stored; it is
-not visible through the API, since every API call is scoped to the calling
-app.
+`default`, or `none`). A message routed to no app is only stored: no
+webhook is sent for it, and only admin apps can read it, texts included,
+through `GET /v1/messages/unrouted` (see
+[api.md](api.md#list-unrouted-messages)).
 
 ## Webhooks
 
@@ -539,10 +557,10 @@ Client applications.
 | `name` | Unique, used by the CLI. |
 | `key_prefix` | Public lookup part of the API key (12 hex characters), unique. |
 | `key_hash` | SHA-256 of the full API key. The key itself is never stored. |
-| `admin` | May pause/resume the modem, read `/metrics` on the main listener, and use the dev routes. |
+| `admin` | May list the inbound messages routed to no app, pause/resume the modem, read `/metrics` on the main listener, and use the dev routes. |
 | `enabled` | A disabled app's key is refused (`403`), its queued messages are cancelled, and it receives no webhooks or inbound routing. |
 | `webhook_url`, `webhook_secret` | Webhook target and HMAC secret (stored in clear: it is needed to sign). |
-| `inbound_keywords` | Upper-case keywords for inbound routing. |
+| `inbound_keywords` | Upper-case keywords for inbound routing, single words. The CLI keeps them unique across apps. |
 | `daily_quota` | Messages the app may have accepted over the last 24 hours. `NULL` follows `outbound.daily_quota`, `0` is unlimited. |
 
 ### `messages`
@@ -570,7 +588,8 @@ Notable indexes: the idempotency key (unique, per app), the inbound dedup
 key (unique, inbound only, excluding released keys), inbound messages
 without a readable time whose key is held (partial), the outbound queue
 (partial, `queued`), stale sends (partial, `sending`), per-app listing
-`(app_id, created_at, id)`, reply correlation by peer and attempt time
+`(app_id, created_at, id)` (also serving the listing of messages without
+an app), reply correlation by peer and attempt time
 on outbound rows, and creation time (all rows, and partial on rows whose
 text is not purged yet, for the retention job).
 

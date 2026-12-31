@@ -49,6 +49,7 @@ pub struct AppState {
         messages::send,
         messages::get,
         messages::list,
+        messages::list_unrouted,
         modem::status,
         modem::pause,
         modem::resume,
@@ -86,6 +87,7 @@ impl utoipa::Modify for BearerAuth {
 pub fn router(state: AppState, metrics_on_main: bool) -> Router {
     let mut v1 = Router::new()
         .route("/messages", post(messages::send).get(messages::list))
+        .route("/messages/unrouted", get(messages::list_unrouted))
         .route("/messages/{id}", get(messages::get))
         .route("/modem", get(modem::status))
         .route("/modem/pause", post(modem::pause))

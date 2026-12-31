@@ -255,6 +255,7 @@ impl InboundPoller {
         let mut tx = self.pool.begin().await?;
         release_unlisted_undated(&mut tx, &counts).await?;
         let mut queued_webhooks = false;
+        let mut unrouted = 0;
         let mut stored = Vec::with_capacity(entries.len());
         let mut failed = HashSet::new();
         let scanned_at = Utc::now();
@@ -284,6 +285,9 @@ impl InboundPoller {
                     );
                     metrics::counter!(m::INBOUND_MESSAGES, "routed_by" => routed_by).increment(1);
                     queued_webhooks |= queued;
+                    if routed_by == "none" {
+                        unrouted += 1;
+                    }
                 }
                 Err(e) => {
                     savepoint.rollback().await?;
@@ -299,6 +303,17 @@ impl InboundPoller {
             }
         }
         tx.commit().await?;
+        // With a default app that exists and is enabled, every message is
+        // routed to some app.
+        if let Some(name) = &self.config.default_app
+            && unrouted > 0
+        {
+            tracing::warn!(
+                default_app = %name,
+                count = unrouted,
+                "inbound SMS stored without an app: inbound.default_app names no enabled app"
+            );
+        }
         // Deleting an identical entry would let the one left on the device
         // take its occurrence number at the next scan, and be taken for it.
         let deletable = entries
@@ -342,10 +357,11 @@ impl InboundPoller {
             raw_time,
             body_sha256,
         } = &entry.fingerprint;
+        // The message was received before the scan: a later device time
+        // means the device clock runs ahead of the gateway's.
         let reply_timestamp = device_time
             .and_then(|at| self.timezone.from_local_datetime(&at).single())
-            .map(|at| at.with_timezone(&Utc))
-            .filter(|at| *at <= scanned_at);
+            .map(|at| at.with_timezone(&Utc).min(scanned_at));
         let received_at = device_time.map(|at| device_time_to_utc(self.timezone, at));
         let (app_id, routed_by) = self
             .route(
@@ -449,6 +465,53 @@ impl InboundPoller {
     }
 }
 
+/// Logs a warning for each routing setting that sends inbound SMS
+/// elsewhere than configured. Only advisory: the gateway starts anyway, as
+/// apps can be created or changed while it runs.
+pub async fn check_routing(pool: &PgPool, config: &InboundConfig) {
+    if let Err(e) = log_routing_problems(pool, config).await {
+        tracing::warn!(error = %e, "cannot check the inbound routing settings");
+    }
+}
+
+async fn log_routing_problems(pool: &PgPool, config: &InboundConfig) -> sqlx::Result<()> {
+    if let Some(name) = &config.default_app {
+        match apps::find_by_name(pool, name).await? {
+            None => tracing::warn!(
+                default_app = %name,
+                "inbound.default_app names no app: inbound SMS matching no keyword nor reply \
+                 are stored without an app until it is created"
+            ),
+            Some(app) if !app.enabled => tracing::warn!(
+                default_app = %name,
+                "inbound.default_app names a disabled app: inbound SMS matching no keyword \
+                 nor reply are stored without an app until it is enabled"
+            ),
+            Some(_) => {}
+        }
+    }
+    let issues = apps::keyword_issues(pool).await?;
+    if !issues.duplicated.is_empty() || !issues.unusable.is_empty() {
+        let duplicated: Vec<String> = issues
+            .duplicated
+            .iter()
+            .map(|(keyword, apps)| format!("{keyword:?} ({})", apps.join(", ")))
+            .collect();
+        let unusable: Vec<String> = issues
+            .unusable
+            .iter()
+            .map(|(keyword, app)| format!("{keyword:?} ({app})"))
+            .collect();
+        tracing::warn!(
+            duplicated = %duplicated.join("; "),
+            unusable = %unusable.join("; "),
+            "inbound keywords owned by several apps go to the oldest enabled one (listed \
+             first), unusable keywords never match: change them with `sms-gateway app update`"
+        );
+    }
+    Ok(())
+}
+
 /// Releases the dedup key of the undated occurrences a complete listing no
 /// longer contains: per fingerprint, the active occurrences numbered above
 /// the count listed, which is zero for a fingerprint absent from it. The
@@ -493,7 +556,8 @@ fn replace_nul(s: &str) -> String {
     s.replace('\0', "\u{FFFD}")
 }
 
-/// The app whose keyword is the first word of `text` (case-insensitive).
+/// The app whose keyword is the first word of `text` (case-insensitive),
+/// the first one in `apps` if several own it.
 pub fn keyword_app<'a>(text: &str, apps: &'a [App]) -> Option<&'a App> {
     let first = text.split_whitespace().next()?.to_uppercase();
     apps.iter().find(|a| a.inbound_keywords.contains(&first))

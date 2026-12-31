@@ -14,6 +14,7 @@ routes are not part of the OpenAPI document.
   - [Daily quota](#daily-quota)
   - [Get a message](#get-a-message)
   - [List messages](#list-messages)
+  - [List unrouted messages](#list-unrouted-messages)
 - [Modem](#modem)
 - [Health and metrics](#health-and-metrics)
 - [Webhooks](#webhooks)
@@ -42,8 +43,12 @@ the whole key and compares it in constant time.
 | Admin route called by a non-admin app | `403 forbidden` (`admin privileges required`) |
 
 Each app only sees its own messages: the ones it sent and the inbound ones
-routed to it. Admin apps can additionally pause and resume the modem, read
-`/metrics` on the main listener and use the development routes.
+routed to it. Admin apps can additionally
+[list the inbound messages routed to no app](#list-unrouted-messages),
+pause and resume the modem, read `/metrics` on the main listener and use
+the development routes. An admin key can thus read the sender and text of
+every inbound SMS that no rule routed to an app: give the admin flag only
+to apps allowed to see them.
 
 Every response carries an `X-Request-Id` header (the one sent by the
 client, or a generated UUID), also present in the gateway logs.
@@ -88,7 +93,14 @@ it and the previous key stops working immediately. `update` prints a new
 webhook secret when it generates one (`--rotate-webhook-secret`, or a
 webhook URL set on an app that had none). Keywords are case-insensitive
 and stored upper-case; `--keyword` is repeatable and accepts
-comma-separated values. Webhook URLs must be `http` or `https`.
+comma-separated values. Routing compares keywords with the first word of
+an SMS, and a keyword belongs to a single app: `app create` and
+`app update` refuse a keyword containing whitespace, or used by another
+app, enabled or disabled. `app update` only checks the keywords the app
+does not have yet, so that it keeps working on an app that shares a
+keyword with another one since an earlier version (see
+[architecture.md](architecture.md#routing)). Webhook URLs must be `http`
+or `https`.
 
 Each app is limited to a number of messages per 24 hours, the
 [daily quota](#daily-quota): `outbound.daily_quota` (1000 by default),
@@ -176,7 +188,7 @@ Outbound and inbound messages share one representation, also used as the
 | `next_attempt_at` | timestamp or null | Next attempt while a retry is scheduled (status `queued` only). |
 | `sent_at` | timestamp or null | When the device sent or accepted the message (outbound). |
 | `received_at` | timestamp or null | Inbound reception time converted to UTC with `modem.timezone`, or ingestion time if the device time cannot be read. |
-| `routed_by` | string or null | Inbound routing rule: `keyword`, `reply`, `default` (or `none`, never visible through the API). |
+| `routed_by` | string or null | Inbound routing rule: `keyword`, `reply`, `default`, or `none` (only in the [unrouted listing](#list-unrouted-messages)). |
 | `created_at`, `updated_at` | timestamp | RFC 3339, UTC. |
 
 Outbound statuses:
@@ -345,6 +357,39 @@ Pagination is keyset-based on `(created_at, id)`, so it is stable while new
 messages arrive. `next_cursor` is `null` on the last page. Pass it back
 unchanged as `cursor`, with the same filters and `order` as the first
 request: the cursor only encodes the position.
+
+### List unrouted messages
+
+```http
+GET /v1/messages/unrouted
+```
+
+Admin apps only (`403 forbidden` otherwise). Lists the inbound messages
+stored without an app: those matching no keyword nor reply when no
+default app receives them (`routed_by: none`, see
+[routing](architecture.md#routing)), and those of an app deleted from the
+database. Outbound messages and the messages of an existing app are never
+listed. Texts are included until the retention policy purges them.
+
+The response has the same shape and pagination as
+[`GET /v1/messages`](#list-messages):
+
+| Query parameter | Description |
+|---|---|
+| `since` | Only messages created at or after this time (RFC 3339). |
+| `until` | Only messages created before this time (RFC 3339). |
+| `order` | `desc` (default, newest first) or `asc`, by creation time. |
+| `limit` | Page size, 1 to 500 (default 50). |
+| `cursor` | `next_cursor` of the previous page. |
+
+Other parameters, including `direction` and `status`, are rejected with
+`400`.
+
+```sh
+curl -sS -G http://localhost:8080/v1/messages/unrouted \
+  -H "Authorization: Bearer $SMS_ADMIN_KEY" \
+  --data-urlencode since=2026-11-01T00:00:00Z
+```
 
 ## Modem
 

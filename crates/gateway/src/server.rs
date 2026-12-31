@@ -25,6 +25,7 @@ pub async fn serve(config: Config) -> anyhow::Result<()> {
     if config.database.migrate_on_start {
         db::migrate(&pool).await?;
     }
+    workers::inbound::check_routing(&pool, &config.inbound).await;
 
     let modem_config = config
         .modem
